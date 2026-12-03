@@ -37,6 +37,11 @@ public:
     const Group* group(const std::string& name) const;
     const VarMap* hostVars(const std::string& host) const;
 
+    // The variables that apply to a host, merged the way Ansible does:
+    // all:vars, then group vars from least to most specific (parents before
+    // children, ties by name), then the host's own variables.
+    VarMap effectiveVars(const std::string& host) const;
+
     std::size_t hostCount() const { return hostVars_.size(); }
     // Number of user-defined groups (excludes the implicit "all"/"ungrouped").
     std::size_t groupCount() const;
@@ -55,8 +60,17 @@ private:
     std::map<std::string, VarMap> hostVars_;
     std::set<std::string> groupedHosts_;  // hosts that are members of some real group
     std::vector<std::string> ungrouped_;
+    VarMap allVars_;
+    VarMap ungroupedVars_;
     std::vector<std::string> warnings_;
 };
+
+// Splits a string into words like a shell would (quotes, backslashes inside quotes),
+// stopping at a '#' that starts a word.
+std::vector<std::string> splitArgs(const std::string& line);
+
+// Expands a leading '~' to $HOME.
+std::string expandUser(const std::string& path);
 
 // Figures out which inventory Ansible would use by default:
 // $ANSIBLE_INVENTORY, then `inventory` in ansible.cfg ($ANSIBLE_CONFIG,

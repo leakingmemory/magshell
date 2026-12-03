@@ -87,6 +87,36 @@ env = production
         CHECK(!contains(inv.topLevelGroups(), "ungrouped"));
     }
 
+    // Variable inheritance: all:vars < parent group < child group < host
+    {
+        Inventory inv;
+        inv.parseIni(R"(
+[all:vars]
+ansible_user=everyone
+ansible_port=22
+
+[bsd]
+fbsd1 ansible_port=2222
+
+[bsd:vars]
+ansible_python_interpreter="/usr/local/bin/python3.11"
+ansible_user=bsdadmin
+
+[servers:children]
+bsd
+
+[servers:vars]
+ansible_user=serveradmin
+tier=backend
+)");
+        const auto v = inv.effectiveVars("fbsd1");
+        CHECK(v.at("ansible_user") == "bsdadmin");  // child group beats parent
+        CHECK(v.at("tier") == "backend");           // inherited from parent
+        CHECK(v.at("ansible_port") == "2222");      // host beats groups
+        CHECK(v.at("ansible_python_interpreter") == "/usr/local/bin/python3.11");  // unquoted
+        CHECK(!contains(inv.topLevelGroups(), "all"));  // [all:vars] doesn't create a group
+    }
+
     if (failures == 0) std::cout << "all tests passed\n";
     return failures == 0 ? 0 : 1;
 }

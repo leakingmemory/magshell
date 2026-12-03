@@ -1,0 +1,463 @@
+#include "Connection.h"
+
+#include <cctype>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <deque>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "AgentSource.h"
+
+extern char** environ;
+
+using nlohmann::json;
+using Clock = std::chrono::steady_clock;
+
+namespace magshell {
+
+namespace {
+
+constexpr const char* kNoPythonMarker = "MAGSHELL-NOPYTHON";
+constexpr auto kHelloTimeout = std::chrono::seconds(30);
+constexpr auto kDisconnectGrace = std::chrono::seconds(3);
+
+// Stage 1: reads "<length>\n<agent source>" from stdin and runs it.
+// Must not contain quotes, '$', '`', '\' or '!' (it is embedded in the bootstrap script).
+constexpr const char* kStage1 =
+    "import sys;n=int(sys.stdin.buffer.readline());exec(sys.stdin.buffer.read(n))";
+
+bool isSafeInterpreter(const std::string& s) {
+    if (s.empty() || s[0] == '-') return false;
+    for (const char c : s) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '/' ||
+              c == '+' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+std::string lookup(const VarMap& vars, std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        if (const auto it = vars.find(k); it != vars.end() && !it->second.empty()) return it->second;
+    }
+    return {};
+}
+
+std::string describeExit(int status) {
+    if (WIFEXITED(status)) {
+        const int code = WEXITSTATUS(status);
+        return code == 255 ? "ssh error (exit status 255)" : "exit status " + std::to_string(code);
+    }
+    if (WIFSIGNALED(status)) return "killed by signal " + std::to_string(WTERMSIG(status));
+    return "status " + std::to_string(status);
+}
+
+}  // namespace
+
+const char* toString(ConnectionState state) {
+    switch (state) {
+    case ConnectionState::Disconnected: return "disconnected";
+    case ConnectionState::Connecting: return "connecting";
+    case ConnectionState::Connected: return "connected";
+    case ConnectionState::Failed: return "failed";
+    }
+    return "?";
+}
+
+const std::vector<std::string>& defaultInterpreters() {
+    static const std::vector<std::string> list = {
+        "python3",     "python3.14", "python3.13", "python3.12", "python3.11",
+        "python3.10",  "python3.9",  "python3.8",  "python3.7",  "python3.6",
+        "/usr/libexec/platform-python", "python",
+    };
+    return list;
+}
+
+std::string bootstrapScript(const std::vector<std::string>& interpreters) {
+    // /usr/local/bin is where FreeBSD ports install Python; it may be missing
+    // from PATH for non-interactive sessions.
+    std::string s = "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin\"; for p in";
+    for (const auto& i : interpreters)
+        if (isSafeInterpreter(i)) s += " " + i;
+    s += "; do if command -v \"$p\" >/dev/null 2>&1 && "
+         "\"$p\" -c \"import sys;sys.exit(sys.version_info<(3,6))\" >/dev/null 2>&1; "
+         "then exec \"$p\" -I -c \"";
+    s += kStage1;
+    s += "\"; fi; done; echo ";
+    s += kNoPythonMarker;
+    s += "; exit 127";
+    return s;
+}
+
+std::vector<std::string> buildConnectCommand(const std::string& host, const VarMap& vars,
+                                             std::string* error) {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return std::vector<std::string>{};
+    };
+
+    // Ansible variables may be Jinja templates; we can't evaluate those.
+    for (const char* k : {"ansible_host", "ansible_ssh_host", "ansible_user", "ansible_ssh_user",
+                          "ansible_port", "ansible_ssh_port", "ansible_connection",
+                          "ansible_python_interpreter", "ansible_ssh_private_key_file"}) {
+        const auto it = vars.find(k);
+        if (it != vars.end() && it->second.find("{{") != std::string::npos)
+            return fail(std::string(k) + " uses a Jinja template, which is not supported");
+    }
+
+    std::vector<std::string> interpreters;
+    const std::string configured = lookup(vars, {"ansible_python_interpreter"});
+    if (!configured.empty() && configured.rfind("auto", 0) != 0) {
+        if (!isSafeInterpreter(configured))
+            return fail("unsupported ansible_python_interpreter '" + configured + "'");
+        interpreters.push_back(configured);
+    }
+    for (const auto& i : defaultInterpreters()) interpreters.push_back(i);
+    const std::string script = bootstrapScript(interpreters);
+
+    const std::string connection = lookup(vars, {"ansible_connection"});
+    if (connection == "local") return {"/bin/sh", "-c", script};
+    if (!connection.empty() && connection != "ssh" && connection != "smart" &&
+        connection != "paramiko")
+        return fail("unsupported ansible_connection '" + connection + "'");
+
+    std::string target = lookup(vars, {"ansible_host", "ansible_ssh_host"});
+    if (target.empty()) target = host;
+    if (target[0] == '-') return fail("refusing host name starting with '-'");
+
+    std::string ssh = lookup(vars, {"ansible_ssh_executable"});
+    std::vector<std::string> argv = {ssh.empty() ? "ssh" : expandUser(ssh),
+                                     "-T",
+                                     "-o", "BatchMode=yes",
+                                     "-o", "ConnectTimeout=10"};
+    if (auto user = lookup(vars, {"ansible_user", "ansible_ssh_user"}); !user.empty())
+        argv.insert(argv.end(), {"-l", user});
+    if (auto port = lookup(vars, {"ansible_port", "ansible_ssh_port"}); !port.empty())
+        argv.insert(argv.end(), {"-p", port});
+    if (auto key = lookup(vars, {"ansible_ssh_private_key_file", "ansible_private_key_file"});
+        !key.empty())
+        argv.insert(argv.end(), {"-i", expandUser(key)});
+    for (const char* k : {"ansible_ssh_common_args", "ansible_ssh_extra_args"})
+        for (auto& a : splitArgs(lookup(vars, {k}))) argv.push_back(std::move(a));
+
+    argv.push_back(target);
+    // The remote login shell may be csh/tcsh (FreeBSD), so hand everything to sh.
+    argv.push_back("/bin/sh -c '" + script + "'");
+    return argv;
+}
+
+Connection::Connection(std::vector<std::string> argv, ConnectionCallbacks callbacks)
+    : argv_(std::move(argv)), callbacks_(std::move(callbacks)) {}
+
+Connection::~Connection() {
+    silent_ = true;
+    disconnect();
+    terminateProcess();
+    if (reader_.joinable()) reader_.join();
+}
+
+void Connection::start() {
+    static std::once_flag sigpipeOnce;
+    std::call_once(sigpipeOnce, [] { std::signal(SIGPIPE, SIG_IGN); });
+
+    if (argv_.empty()) {
+        setState(ConnectionState::Failed, "no command to run");
+        return;
+    }
+
+    int in[2], out[2], err[2];
+    if (pipe2(in, O_CLOEXEC) != 0) {
+        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
+        return;
+    }
+    if (pipe2(out, O_CLOEXEC) != 0) {
+        close(in[0]), close(in[1]);
+        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
+        return;
+    }
+    if (pipe2(err, O_CLOEXEC) != 0) {
+        close(in[0]), close(in[1]), close(out[0]), close(out[1]);
+        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
+        return;
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
+
+    std::vector<char*> args;
+    for (auto& a : argv_) args.push_back(a.data());
+    args.push_back(nullptr);
+
+    pid_t pid = -1;
+    const int rc = posix_spawnp(&pid, args[0], &actions, nullptr, args.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(in[0]), close(out[1]), close(err[1]);
+
+    if (rc != 0) {
+        close(in[1]), close(out[0]), close(err[0]);
+        setState(ConnectionState::Failed, "cannot run " + argv_[0] + ": " + std::strerror(rc));
+        return;
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+        pid_ = pid;
+    }
+    {
+        std::lock_guard lock(writeMutex_);
+        stdinFd_ = in[1];
+    }
+    stdoutFd_ = out[0];
+    stderrFd_ = err[0];
+    setState(ConnectionState::Connecting);
+
+    // ssh buffers this until the remote loader reads it.
+    writeAll(std::to_string(kAgentSource.size()) + "\n" + std::string(kAgentSource));
+
+    reader_ = std::thread(&Connection::run, this);
+}
+
+void Connection::disconnect() {
+    {
+        std::lock_guard lock(writeMutex_);
+        if (stdinFd_ >= 0) close(stdinFd_);
+        stdinFd_ = -1;
+    }
+    std::lock_guard lock(mutex_);
+    if (!disconnectRequested_) {
+        disconnectRequested_ = true;
+        disconnectAt_ = Clock::now();
+    }
+}
+
+void Connection::terminateProcess() {
+    std::lock_guard lock(mutex_);
+    if (pid_ > 0) kill(pid_, SIGTERM);
+}
+
+bool Connection::request(json req, Reply onReply) {
+    std::int64_t id;
+    {
+        std::lock_guard lock(mutex_);
+        if (state_ != ConnectionState::Connected) return false;
+        id = nextId_++;
+        pending_[id] = std::move(onReply);
+    }
+    req["id"] = id;
+    if (!writeAll(req.dump() + "\n")) {
+        std::lock_guard lock(mutex_);
+        pending_.erase(id);
+        return false;
+    }
+    return true;
+}
+
+ConnectionState Connection::state() const {
+    std::lock_guard lock(mutex_);
+    return state_;
+}
+
+std::string Connection::detail() const {
+    std::lock_guard lock(mutex_);
+    return detail_;
+}
+
+json Connection::info() const {
+    std::lock_guard lock(mutex_);
+    return info_;
+}
+
+bool Connection::writeAll(const std::string& data) {
+    std::lock_guard lock(writeMutex_);
+    if (stdinFd_ < 0) return false;
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = write(stdinFd_, data.data() + off, data.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;  // EPIPE: the remote side is gone; the reader thread reports it
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+void Connection::setState(ConnectionState state, std::string detail) {
+    {
+        std::lock_guard lock(mutex_);
+        state_ = state;
+        detail_ = std::move(detail);
+    }
+    if (!silent_ && callbacks_.onStateChanged) callbacks_.onStateChanged();
+}
+
+void Connection::log(const std::string& line) {
+    if (!silent_ && callbacks_.onLog) callbacks_.onLog(line);
+}
+
+void Connection::failPending(const std::string& error) {
+    std::map<std::int64_t, Reply> pending;
+    {
+        std::lock_guard lock(mutex_);
+        pending.swap(pending_);
+    }
+    for (auto& [id, cb] : pending)
+        if (cb) cb(json{{"type", "reply"}, {"id", id}, {"ok", false}, {"error", error}});
+}
+
+void Connection::handleStdoutLine(const std::string& line) {
+    if (line.empty()) return;
+    const json msg = json::parse(line, nullptr, /*allow_exceptions=*/false);
+    if (msg.is_discarded() || !msg.is_object()) {
+        if (line == kNoPythonMarker) {
+            std::lock_guard lock(mutex_);
+            failReason_ = "no Python 3.6 or newer found on the host";
+        } else {
+            log("unexpected output: " + line);  // e.g. noise from a shell rc file
+        }
+        return;
+    }
+
+    const std::string type = msg.value("type", "");
+    if (type == "hello") {
+        {
+            std::lock_guard lock(mutex_);
+            info_ = msg.value("info", json::object());
+        }
+        setState(ConnectionState::Connected);
+    } else if (type == "reply") {
+        Reply cb;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = pending_.find(msg.value("id", std::int64_t{-1}));
+            if (it != pending_.end()) {
+                cb = std::move(it->second);
+                pending_.erase(it);
+            }
+        }
+        if (cb) cb(msg);
+    } else if (type == "error") {
+        log("agent: " + msg.value("error", line));
+    } else {
+        log("unknown message: " + line);
+    }
+}
+
+void Connection::run() {
+    std::string outBuf, errBuf;
+    std::deque<std::string> recentErrors;
+    bool outOpen = true, errOpen = true, termSent = false, sawHello = false;
+    const auto started = Clock::now();
+    char buf[65536];
+
+    auto drainLines = [](std::string& buffer, const auto& onLine) {
+        std::size_t pos;
+        while ((pos = buffer.find('\n')) != std::string::npos) {
+            std::string line = buffer.substr(0, pos);
+            buffer.erase(0, pos + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            onLine(line);
+        }
+    };
+    auto onOut = [&](const std::string& line) {
+        handleStdoutLine(line);
+        if (state() == ConnectionState::Connected) sawHello = true;
+    };
+    auto onErr = [&](const std::string& line) {
+        if (line.empty()) return;
+        recentErrors.push_back(line);
+        if (recentErrors.size() > 5) recentErrors.pop_front();
+        log(line);
+    };
+
+    while (outOpen || errOpen) {
+        pollfd fds[2];
+        int fdCount = 0, outIdx = -1, errIdx = -1;
+        if (outOpen) outIdx = fdCount, fds[fdCount++] = {stdoutFd_, POLLIN, 0};
+        if (errOpen) errIdx = fdCount, fds[fdCount++] = {stderrFd_, POLLIN, 0};
+
+        const int r = poll(fds, static_cast<nfds_t>(fdCount), 250);
+        if (r < 0 && errno != EINTR) break;
+
+        for (int i = 0; r > 0 && i < fdCount; ++i) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            const ssize_t n = read(fds[i].fd, buf, sizeof buf);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (i == outIdx) {
+                if (n <= 0) outOpen = false;
+                else outBuf.append(buf, static_cast<std::size_t>(n)), drainLines(outBuf, onOut);
+            } else if (i == errIdx) {
+                if (n <= 0) errOpen = false;
+                else errBuf.append(buf, static_cast<std::size_t>(n)), drainLines(errBuf, onErr);
+            }
+        }
+
+        if (!termSent) {
+            bool timedOut = false, graceOver = false;
+            {
+                std::lock_guard lock(mutex_);
+                timedOut = state_ == ConnectionState::Connecting &&
+                           Clock::now() - started > kHelloTimeout;
+                graceOver = disconnectRequested_ && Clock::now() - disconnectAt_ > kDisconnectGrace;
+                if (timedOut) failReason_ = "timed out waiting for the remote agent to start";
+            }
+            if (timedOut || graceOver) {
+                terminateProcess();
+                termSent = true;
+            }
+        }
+    }
+    if (!outBuf.empty()) onOut(outBuf);
+    if (!errBuf.empty()) onErr(errBuf);
+    close(stdoutFd_);
+    close(stderrFd_);
+
+    pid_t pid;
+    {
+        std::lock_guard lock(mutex_);
+        pid = pid_;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    {
+        std::lock_guard lock(writeMutex_);
+        if (stdinFd_ >= 0) close(stdinFd_);
+        stdinFd_ = -1;
+    }
+
+    std::string reason;
+    bool requested;
+    {
+        std::lock_guard lock(mutex_);
+        pid_ = -1;
+        reason = failReason_;
+        requested = disconnectRequested_;
+    }
+    failPending("connection closed");
+
+    if (reason.empty() && requested) {
+        setState(ConnectionState::Disconnected);
+        return;
+    }
+    if (reason.empty()) {
+        if (sawHello)
+            reason = "connection lost (" + describeExit(status) + ")";
+        else if (!recentErrors.empty())
+            reason = recentErrors.back();
+        else
+            reason = describeExit(status);
+    }
+    setState(ConnectionState::Failed, reason);
+}
+
+}  // namespace magshell

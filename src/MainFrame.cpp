@@ -8,21 +8,42 @@
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
 #include <wx/sizer.h>
+#include <wx/splitter.h>
 #include <wx/statusbr.h>
+#include <wx/textctrl.h>
+#include <wx/textdlg.h>
+
+using nlohmann::json;
 
 namespace magshell {
 
 namespace {
 
-enum Icon { IconGroup = 0, IconHost = 1 };
+enum Icon { IconGroup, IconHost, IconConnecting, IconConnected, IconFailed };
 
-// Remembers what a tree item represents so tooltips can show its variables.
+enum {
+    ID_Connect = wxID_HIGHEST + 1,
+    ID_Disconnect,
+    ID_RunCommand,
+};
+
+// Remembers what a tree item represents.
 class ItemData : public wxTreeItemData {
 public:
     ItemData(bool isHost, std::string name) : isHost(isHost), name(std::move(name)) {}
     bool isHost;
     std::string name;
 };
+
+int iconFor(ConnectionState state) {
+    switch (state) {
+    case ConnectionState::Connecting: return IconConnecting;
+    case ConnectionState::Connected: return IconConnected;
+    case ConnectionState::Failed: return IconFailed;
+    case ConnectionState::Disconnected: break;
+    }
+    return IconHost;
+}
 
 wxString formatVars(const VarMap& vars) {
     wxString s;
@@ -33,10 +54,18 @@ wxString formatVars(const VarMap& vars) {
     return s;
 }
 
+wxString describeInfo(const json& info) {
+    if (!info.is_object()) return {};
+    return wxString::FromUTF8(info.value("os", "?")) + ", Python " +
+           wxString::FromUTF8(info.value("python", "?")) + " (" +
+           wxString::FromUTF8(info.value("executable", "?")) + "), user " +
+           wxString::FromUTF8(info.value("user", "?"));
+}
+
 }  // namespace
 
 MainFrame::MainFrame(std::filesystem::path inventoryPath)
-    : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(480, 640)),
+    : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(720, 760)),
       inventoryPath_(std::move(inventoryPath)) {
     auto* fileMenu = new wxMenu;
     fileMenu->Append(wxID_OPEN, "&Open Inventory...\tCtrl+O");
@@ -44,35 +73,66 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     fileMenu->AppendSeparator();
     fileMenu->Append(wxID_EXIT);
 
+    auto* hostMenu = new wxMenu;
+    hostMenu->Append(ID_Connect, "&Connect\tCtrl+K", "Connect to the selected host or group");
+    hostMenu->Append(ID_Disconnect, "&Disconnect\tCtrl+D");
+    hostMenu->Append(ID_RunCommand, "&Run Command...\tCtrl+E",
+                     "Run a shell command on the connected hosts in the selection");
+
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
 
     auto* menuBar = new wxMenuBar;
     menuBar->Append(fileMenu, "&File");
+    menuBar->Append(hostMenu, "&Host");
     menuBar->Append(helpMenu, "&Help");
     SetMenuBar(menuBar);
     CreateStatusBar();
 
-    tree_ = new wxTreeCtrl(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+    auto* splitter = new wxSplitterWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                          wxSP_LIVE_UPDATE | wxSP_3D);
+    splitter->SetMinimumPaneSize(FromDIP(80));
+    splitter->SetSashGravity(0.6);
+
+    tree_ = new wxTreeCtrl(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                            wxTR_DEFAULT_STYLE | wxTR_HIDE_ROOT);
     const wxSize iconSize = FromDIP(wxSize(16, 16));
     auto* images = new wxImageList(iconSize.x, iconSize.y);
-    images->Add(wxArtProvider::GetBitmap(wxART_FOLDER, wxART_OTHER, iconSize));
-    images->Add(wxArtProvider::GetBitmap(wxART_NORMAL_FILE, wxART_OTHER, iconSize));
+    for (const auto& art : {wxART_FOLDER, wxART_NORMAL_FILE, wxART_GO_FORWARD, wxART_TICK_MARK,
+                            wxART_CROSS_MARK})
+        images->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
     tree_->AssignImageList(images);
 
+    log_ = new wxTextCtrl(splitter, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
+                          wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxTE_RICH2);
+    log_->SetFont(wxFont(wxFontInfo().Family(wxFONTFAMILY_TELETYPE)));
+
+    splitter->SplitHorizontally(tree_, log_, FromDIP(-220));
+
     auto* sizer = new wxBoxSizer(wxVERTICAL);
-    sizer->Add(tree_, 1, wxEXPAND);
+    sizer->Add(splitter, 1, wxEXPAND);
     SetSizer(sizer);
 
     Bind(wxEVT_MENU, &MainFrame::onOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
     Bind(wxEVT_MENU, &MainFrame::onQuit, this, wxID_EXIT);
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
+    Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
+    Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
+    Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
+    tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, &MainFrame::onTreeActivated, this);
+    tree_->Bind(wxEVT_TREE_ITEM_MENU, &MainFrame::onTreeMenu, this);
     tree_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &MainFrame::onTreeTooltip, this);
 
     loadInventory();
 }
+
+MainFrame::~MainFrame() {
+    // Terminates every ssh process and joins its reader thread.
+    connections_.clear();
+}
+
+// ---------------------------------------------------------------- inventory
 
 void MainFrame::loadInventory() {
     inventory_ = Inventory{};
@@ -98,6 +158,7 @@ void MainFrame::loadInventory() {
 void MainFrame::populateTree() {
     tree_->Freeze();
     tree_->DeleteAllItems();
+    hostItems_.clear();
     const wxTreeItemId root = tree_->AddRoot("all", IconGroup);
 
     for (const auto& name : inventory_.topLevelGroups()) {
@@ -110,6 +171,9 @@ void MainFrame::populateTree() {
     for (auto child = tree_->GetFirstChild(root, cookie); child.IsOk();
          child = tree_->GetNextChild(root, cookie))
         tree_->Expand(child);
+
+    // Connections survive a reload; show their state on the new items.
+    for (const auto& [host, conn] : connections_) refreshHostItems(host);
     tree_->Thaw();
 }
 
@@ -128,11 +192,165 @@ void MainFrame::addGroupNode(const wxTreeItemId& parent, const std::string& grou
     const auto children = g->children;
     const auto hosts = g->hosts;
     for (const auto& child : children) addGroupNode(node, child, path);
-    for (const auto& host : hosts)
-        tree_->AppendItem(node, wxString::FromUTF8(host), IconHost, -1, new ItemData(true, host));
+    for (const auto& host : hosts) {
+        const wxTreeItemId item = tree_->AppendItem(node, wxString::FromUTF8(host), IconHost, -1,
+                                                    new ItemData(true, host));
+        hostItems_[host].push_back(item);
+    }
 
     path.erase(groupName);
 }
+
+void MainFrame::refreshHostItems(const std::string& host) {
+    const auto it = hostItems_.find(host);
+    if (it == hostItems_.end()) return;
+    const int icon = iconFor(stateOf(host));
+    for (const auto& item : it->second) tree_->SetItemImage(item, icon);
+}
+
+std::vector<std::string> MainFrame::hostsUnder(const wxTreeItemId& item) const {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    std::vector<wxTreeItemId> stack = {item};
+    while (!stack.empty()) {
+        const wxTreeItemId cur = stack.back();
+        stack.pop_back();
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(cur));
+            data && data->isHost) {
+            if (seen.insert(data->name).second) out.push_back(data->name);
+            continue;
+        }
+        std::vector<wxTreeItemId> children;
+        wxTreeItemIdValue cookie;
+        for (auto c = tree_->GetFirstChild(cur, cookie); c.IsOk();
+             c = tree_->GetNextChild(cur, cookie))
+            children.push_back(c);
+        stack.insert(stack.end(), children.rbegin(), children.rend());  // keep tree order
+    }
+    return out;
+}
+
+std::vector<std::string> MainFrame::selectedHosts() const {
+    const wxTreeItemId sel = tree_->GetSelection();
+    return sel.IsOk() ? hostsUnder(sel) : std::vector<std::string>{};
+}
+
+// ---------------------------------------------------------------- connections
+
+ConnectionState MainFrame::stateOf(const std::string& host) const {
+    const auto it = connections_.find(host);
+    return it == connections_.end() ? ConnectionState::Disconnected : it->second->state();
+}
+
+void MainFrame::connectHost(const std::string& host) {
+    const ConnectionState st = stateOf(host);
+    if (st == ConnectionState::Connecting || st == ConnectionState::Connected) return;
+
+    std::string error;
+    auto argv = buildConnectCommand(host, inventory_.effectiveVars(host), &error);
+    if (argv.empty()) {
+        appendLog(host, "cannot connect: " + wxString::FromUTF8(error));
+        return;
+    }
+
+    // Log the transport command without the (long) remote bootstrap script.
+    wxString shown;
+    for (std::size_t i = 0; i + 1 < argv.size(); ++i) shown += wxString::FromUTF8(argv[i]) + " ";
+    appendLog(host, shown.Trim());
+
+    // Callbacks arrive on the connection's thread; hop to the GUI thread.
+    ConnectionCallbacks cb;
+    cb.onStateChanged = [this, host] { CallAfter([this, host] { onConnectionStateChanged(host); }); };
+    cb.onLog = [this, host](const std::string& line) {
+        CallAfter([this, host, line] { appendLog(host, wxString::FromUTF8(line)); });
+    };
+
+    loggedState_.erase(host);
+    auto& slot = connections_[host];
+    slot = std::make_unique<Connection>(std::move(argv), std::move(cb));  // drops any old one
+    slot->start();
+}
+
+void MainFrame::disconnectHost(const std::string& host) {
+    if (const auto it = connections_.find(host); it != connections_.end()) it->second->disconnect();
+}
+
+void MainFrame::onConnectionStateChanged(const std::string& host) {
+    const auto it = connections_.find(host);
+    if (it == connections_.end()) return;
+    const Connection& conn = *it->second;
+    const ConnectionState st = conn.state();
+
+    const auto logged = loggedState_.find(host);
+    if (logged == loggedState_.end() || logged->second != st) {
+        loggedState_[host] = st;
+        switch (st) {
+        case ConnectionState::Connecting: appendLog(host, "connecting..."); break;
+        case ConnectionState::Connected:
+            appendLog(host, "connected: " + describeInfo(conn.info()));
+            break;
+        case ConnectionState::Failed:
+            appendLog(host, "failed: " + wxString::FromUTF8(conn.detail()));
+            break;
+        case ConnectionState::Disconnected: appendLog(host, "disconnected"); break;
+        }
+    }
+    refreshHostItems(host);
+}
+
+void MainFrame::runCommand(const std::vector<std::string>& hosts) {
+    std::vector<std::string> targets;
+    for (const auto& h : hosts)
+        if (stateOf(h) == ConnectionState::Connected) targets.push_back(h);
+    if (targets.empty()) {
+        wxMessageBox("None of the selected hosts are connected.", "Run Command",
+                     wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+
+    wxTextEntryDialog dlg(this,
+                          wxString::Format("Shell command to run on %zu host(s):", targets.size()),
+                          "Run Command", lastCommand_);
+    if (dlg.ShowModal() != wxID_OK || dlg.GetValue().Trim().empty()) return;
+    lastCommand_ = dlg.GetValue();
+    const std::string command = lastCommand_.utf8_string();
+
+    for (const auto& host : targets) {
+        appendLog(host, "$ " + lastCommand_);
+        const json req = {{"op", "exec"}, {"shell", command}};
+        const bool sent = connections_.at(host)->request(req, [this, host](const json& reply) {
+            CallAfter([this, host, reply] { showExecResult(host, reply); });
+        });
+        if (!sent) appendLog(host, "not connected");
+    }
+}
+
+void MainFrame::showExecResult(const std::string& host, const json& reply) {
+    if (!reply.value("ok", false)) {
+        appendLog(host, "error: " + wxString::FromUTF8(reply.value("error", "unknown error")));
+        return;
+    }
+    const json result = reply.value("result", json::object());
+    const std::string out = result.value("stdout", "");
+    const std::string err = result.value("stderr", "");
+    if (!out.empty()) appendLog(host, wxString::FromUTF8(out));
+    if (!err.empty()) appendLog(host, wxString::FromUTF8(err));
+    if (result.value("timed_out", false))
+        appendLog(host, "timed out");
+    else
+        appendLog(host, wxString::Format("exit status %d", result.value("rc", -1)));
+}
+
+void MainFrame::appendLog(const std::string& host, const wxString& text) {
+    wxString body = text;
+    while (body.EndsWith("\n")) body.RemoveLast();
+    const wxString prefix = "[" + wxString::FromUTF8(host) + "] ";
+    wxString out;
+    for (const auto& line : wxSplit(body, '\n', '\0')) out += prefix + line + "\n";
+    log_->AppendText(out);
+}
+
+// ---------------------------------------------------------------- events
 
 void MainFrame::onOpen(wxCommandEvent&) {
     wxFileDialog dlg(this, "Open Ansible inventory",
@@ -150,20 +368,75 @@ void MainFrame::onQuit(wxCommandEvent&) { Close(true); }
 void MainFrame::onAbout(wxCommandEvent&) {
     wxAboutDialogInfo info;
     info.SetName("magshell");
-    info.SetDescription("Browse hosts from an Ansible inventory.");
+    info.SetDescription("Browse hosts from an Ansible inventory and run commands on them.");
     wxAboutBox(info, this);
+}
+
+void MainFrame::onConnect(wxCommandEvent&) {
+    for (const auto& h : selectedHosts()) connectHost(h);
+}
+
+void MainFrame::onDisconnect(wxCommandEvent&) {
+    for (const auto& h : selectedHosts()) disconnectHost(h);
+}
+
+void MainFrame::onRunCommand(wxCommandEvent&) { runCommand(selectedHosts()); }
+
+void MainFrame::onTreeActivated(wxTreeEvent& event) {
+    const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(event.GetItem()));
+    if (!data || !data->isHost) {
+        event.Skip();  // groups: default expand/collapse
+        return;
+    }
+    if (stateOf(data->name) == ConnectionState::Connected)
+        runCommand({data->name});
+    else
+        connectHost(data->name);
+}
+
+void MainFrame::onTreeMenu(wxTreeEvent& event) {
+    const wxTreeItemId item = event.GetItem();
+    if (!item.IsOk()) return;
+    tree_->SelectItem(item);
+    const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item));
+
+    wxMenu menu;
+    if (data && data->isHost) {
+        const ConnectionState st = stateOf(data->name);
+        const bool busy = st == ConnectionState::Connecting || st == ConnectionState::Connected;
+        menu.Append(ID_Connect, "&Connect")->Enable(!busy);
+        menu.Append(ID_Disconnect, "&Disconnect")->Enable(busy);
+        menu.AppendSeparator();
+        menu.Append(ID_RunCommand, "&Run Command...")->Enable(st == ConnectionState::Connected);
+    } else {
+        menu.Append(ID_Connect, "&Connect All");
+        menu.Append(ID_Disconnect, "&Disconnect All");
+        menu.AppendSeparator();
+        menu.Append(ID_RunCommand, "&Run Command on Connected Hosts...");
+    }
+    PopupMenu(&menu);
 }
 
 void MainFrame::onTreeTooltip(wxTreeEvent& event) {
     const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(event.GetItem()));
     if (!data) return;
-    const VarMap* vars = nullptr;
+
+    wxString tip;
     if (data->isHost) {
-        vars = inventory_.hostVars(data->name);
+        const ConnectionState st = stateOf(data->name);
+        tip = wxString("state: ") + toString(st);
+        if (const auto it = connections_.find(data->name); it != connections_.end()) {
+            if (st == ConnectionState::Connected)
+                tip += "\n" + describeInfo(it->second->info());
+            else if (st == ConnectionState::Failed)
+                tip += "\n" + wxString::FromUTF8(it->second->detail());
+        }
+        const VarMap vars = inventory_.effectiveVars(data->name);
+        if (!vars.empty()) tip += "\n\n" + formatVars(vars);
     } else if (const Group* g = inventory_.group(data->name)) {
-        vars = &g->vars;
+        tip = formatVars(g->vars);
     }
-    if (vars && !vars->empty()) event.SetToolTip(formatVars(*vars));
+    if (!tip.empty()) event.SetToolTip(tip);
 }
 
 }  // namespace magshell

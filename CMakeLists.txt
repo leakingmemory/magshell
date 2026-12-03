@@ -6,21 +6,45 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# The inventory parser has no wx dependency so it can be tested on its own.
-add_library(inventory STATIC src/Inventory.cpp)
-target_include_directories(inventory PUBLIC src)
-target_compile_options(inventory PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)
+
+find_package(nlohmann_json 3.10 QUIET)
+if(NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz)
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
+# Embed the remote agent into the binary. Re-runs configure when agent.py changes.
+set(AGENT_PY ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AGENT_PY})
+file(READ ${AGENT_PY} MAGSHELL_AGENT_SOURCE)
+configure_file(src/AgentSource.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AgentSource.h @ONLY)
+
+# Everything that doesn't need wxWidgets, so it can be tested on its own.
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp)
+target_include_directories(magshell_core
+    PUBLIC src
+    PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(magshell_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
+target_compile_options(magshell_core PRIVATE -Wall -Wextra)
 
 find_package(wxWidgets 3.2 REQUIRED COMPONENTS core base)
 include(${wxWidgets_USE_FILE})
 
 add_executable(magshell src/App.cpp src/MainFrame.cpp)
-target_link_libraries(magshell PRIVATE inventory ${wxWidgets_LIBRARIES})
+target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES})
 target_compile_options(magshell PRIVATE -Wall -Wextra)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(inventory_test tests/inventory_test.cpp)
-    target_link_libraries(inventory_test PRIVATE inventory)
+    target_link_libraries(inventory_test PRIVATE magshell_core)
     add_test(NAME inventory_test COMMAND inventory_test)
+
+    # Runs the real bootstrap + agent through a local /bin/sh (needs python3 >= 3.6).
+    add_executable(connection_test tests/connection_test.cpp)
+    target_link_libraries(connection_test PRIVATE magshell_core)
+    add_test(NAME connection_test COMMAND connection_test)
 endif()

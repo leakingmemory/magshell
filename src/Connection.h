@@ -1,0 +1,102 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <sys/types.h>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "Inventory.h"
+
+namespace magshell {
+
+enum class ConnectionState { Disconnected, Connecting, Connected, Failed };
+
+const char* toString(ConnectionState state);
+
+// Callbacks are invoked from the connection's reader thread.
+struct ConnectionCallbacks {
+    std::function<void()> onStateChanged;
+    std::function<void(const std::string& line)> onLog;  // ssh stderr and diagnostics
+};
+
+// One remote agent session: spawns the transport command (normally ssh),
+// streams the Python agent into it and exchanges JSON messages.
+class Connection {
+public:
+    using Reply = std::function<void(const nlohmann::json& reply)>;
+
+    Connection(std::vector<std::string> argv, ConnectionCallbacks callbacks);
+    ~Connection();
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+
+    void start();
+    // Closes the agent's stdin so it exits; forcibly terminates after a grace period.
+    void disconnect();
+
+    // Sends a request; `onReply` is called (on the reader thread) with the agent's
+    // reply, or with {"ok": false, "error": ...} if the connection drops first.
+    // Returns false if not connected.
+    bool request(nlohmann::json req, Reply onReply);
+
+    ConnectionState state() const;
+    std::string detail() const;    // failure reason, if any
+    nlohmann::json info() const;   // system info from the agent's hello
+
+private:
+    void run();
+    void handleStdoutLine(const std::string& line);
+    void setState(ConnectionState state, std::string detail = {});
+    void log(const std::string& line);
+    bool writeAll(const std::string& data);
+    void terminateProcess();
+    void failPending(const std::string& error);
+
+    std::vector<std::string> argv_;
+    ConnectionCallbacks callbacks_;
+
+    mutable std::mutex mutex_;  // guards everything below except the fds/thread
+    ConnectionState state_ = ConnectionState::Disconnected;
+    std::string detail_;
+    std::string failReason_;
+    nlohmann::json info_;
+    std::map<std::int64_t, Reply> pending_;
+    std::int64_t nextId_ = 1;
+    pid_t pid_ = -1;
+    bool disconnectRequested_ = false;
+    std::chrono::steady_clock::time_point disconnectAt_;
+
+    std::mutex writeMutex_;
+    int stdinFd_ = -1;
+    int stdoutFd_ = -1;
+    int stderrFd_ = -1;
+    std::thread reader_;
+    std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
+};
+
+// Python interpreters probed on the remote side, in order, after any
+// ansible_python_interpreter. Covers Gentoo/Ubuntu (python3) and FreeBSD
+// (/usr/local/bin/python3.X, often without a plain python3).
+const std::vector<std::string>& defaultInterpreters();
+
+// The POSIX sh script that finds a Python >= 3.6 and starts the agent loader.
+// Contains no single quotes, '!' or newlines, so it survives csh/tcsh login shells.
+std::string bootstrapScript(const std::vector<std::string>& interpreters);
+
+// Builds the argv used to reach `host` from its (effective) Ansible variables:
+// ansible_host, ansible_user, ansible_port, ansible_ssh_private_key_file,
+// ansible_ssh_common_args, ansible_ssh_extra_args, ansible_ssh_executable,
+// ansible_python_interpreter and ansible_connection (ssh or local).
+// Returns an empty vector and sets `error` if the host can't be reached this way.
+std::vector<std::string> buildConnectCommand(const std::string& host, const VarMap& vars,
+                                             std::string* error);
+
+}  // namespace magshell

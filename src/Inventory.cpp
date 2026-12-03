@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -22,9 +23,28 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-// Splits a line into whitespace-separated tokens, honouring quotes and
-// stopping at an unquoted '#' that starts a token (an inline comment).
-std::vector<std::string> tokenize(const std::string& line) {
+std::string unquote(const std::string& s) {
+    if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front())
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+bool isIgnoredInventoryFile(const fs::path& p) {
+    const std::string name = p.filename().string();
+    if (name.empty() || name[0] == '.' || name.back() == '~') return true;
+    static const std::set<std::string> ignoredExt = {".orig", ".ini.bak", ".cfg", ".retry",
+                                                     ".pyc", ".pyo", ".swp", ".bak"};
+    return ignoredExt.count(p.extension().string()) > 0;
+}
+
+bool isYamlOrJson(const fs::path& p) {
+    const std::string ext = p.extension().string();
+    return ext == ".yml" || ext == ".yaml" || ext == ".json";
+}
+
+}  // namespace
+
+std::vector<std::string> splitArgs(const std::string& line) {
     std::vector<std::string> out;
     std::string cur;
     bool inToken = false;
@@ -65,21 +85,6 @@ std::string expandUser(const std::string& p) {
     }
     return p;
 }
-
-bool isIgnoredInventoryFile(const fs::path& p) {
-    const std::string name = p.filename().string();
-    if (name.empty() || name[0] == '.' || name.back() == '~') return true;
-    static const std::set<std::string> ignoredExt = {".orig", ".ini.bak", ".cfg", ".retry",
-                                                     ".pyc", ".pyo", ".swp", ".bak"};
-    return ignoredExt.count(p.extension().string()) > 0;
-}
-
-bool isYamlOrJson(const fs::path& p) {
-    const std::string ext = p.extension().string();
-    return ext == ".yml" || ext == ".yaml" || ext == ".json";
-}
-
-}  // namespace
 
 std::vector<std::string> Inventory::expandHostPattern(const std::string& pattern) {
     const auto open = pattern.find('[');
@@ -197,7 +202,7 @@ void Inventory::parseIni(const std::string& text, const std::string& source) {
 
         switch (section) {
         case Section::Hosts: {
-            const auto tokens = tokenize(line);
+            const auto tokens = splitArgs(line);
             if (tokens.empty()) break;
             VarMap vars;
             for (std::size_t i = 1; i < tokens.size(); ++i) {
@@ -213,7 +218,7 @@ void Inventory::parseIni(const std::string& text, const std::string& source) {
             break;
         }
         case Section::Children: {
-            const auto tokens = tokenize(line);
+            const auto tokens = splitArgs(line);
             if (tokens.empty()) break;
             const std::string& child = tokens[0];
             if (current == kAll) {
@@ -232,7 +237,14 @@ void Inventory::parseIni(const std::string& text, const std::string& source) {
                 warn("ignoring malformed group variable '" + line + "'");
                 break;
             }
-            ensureGroup(current).vars[trim(line.substr(0, eq))] = trim(line.substr(eq + 1));
+            const std::string key = trim(line.substr(0, eq));
+            const std::string value = unquote(trim(line.substr(eq + 1)));
+            if (current == kAll)
+                allVars_[key] = value;
+            else if (current == kUngrouped)
+                ungroupedVars_[key] = value;
+            else
+                ensureGroup(current).vars[key] = value;
             break;
         }
         }
@@ -306,6 +318,49 @@ const Group* Inventory::group(const std::string& name) const {
 const VarMap* Inventory::hostVars(const std::string& host) const {
     const auto it = hostVars_.find(host);
     return it == hostVars_.end() ? nullptr : &it->second;
+}
+
+VarMap Inventory::effectiveVars(const std::string& host) const {
+    std::map<std::string, std::vector<std::string>> parents;
+    for (const auto& [name, g] : groups_)
+        for (const auto& c : g.children) parents[c].push_back(name);
+
+    // Every group the host belongs to, directly or through child groups.
+    std::set<std::string> member;
+    std::vector<std::string> stack;
+    for (const auto& [name, g] : groups_)
+        if (std::find(g.hosts.begin(), g.hosts.end(), host) != g.hosts.end()) stack.push_back(name);
+    while (!stack.empty()) {
+        const std::string name = stack.back();
+        stack.pop_back();
+        if (!member.insert(name).second) continue;
+        for (const auto& p : parents[name]) stack.push_back(p);
+    }
+
+    // Depth = longest path from "all"; deeper groups override shallower ones.
+    std::map<std::string, int> depth;
+    std::set<std::string> visiting;
+    std::function<int(const std::string&)> depthOf = [&](const std::string& name) -> int {
+        if (const auto it = depth.find(name); it != depth.end()) return it->second;
+        if (!visiting.insert(name).second) return 0;  // cycle
+        int d = 1;
+        for (const auto& p : parents[name]) d = std::max(d, depthOf(p) + 1);
+        visiting.erase(name);
+        return depth[name] = d;
+    };
+    std::vector<std::string> ordered(member.begin(), member.end());
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const auto& a, const auto& b) {
+        return depthOf(a) < depthOf(b);
+    });
+
+    VarMap result = allVars_;
+    if (!groupedHosts_.count(host))
+        for (const auto& [k, v] : ungroupedVars_) result[k] = v;
+    for (const auto& name : ordered)
+        for (const auto& [k, v] : groups_.at(name).vars) result[k] = v;
+    if (const auto it = hostVars_.find(host); it != hostVars_.end())
+        for (const auto& [k, v] : it->second) result[k] = v;
+    return result;
 }
 
 std::size_t Inventory::groupCount() const { return groups_.size(); }
