@@ -24,7 +24,7 @@ namespace magshell {
 namespace {
 
 constexpr const char* kNoPythonMarker = "MAGSHELL-NOPYTHON";
-constexpr auto kHelloTimeout = std::chrono::seconds(30);
+constexpr auto kHelloTimeout = std::chrono::seconds(60);  // must exceed ssh ConnectTimeout
 constexpr auto kDisconnectGrace = std::chrono::seconds(3);
 
 // Stage 1: reads "<length>\n<agent source>" from stdin and runs it.
@@ -135,7 +135,7 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
     std::vector<std::string> argv = {ssh.empty() ? "ssh" : expandUser(ssh),
                                      "-T",
                                      "-o", "BatchMode=yes",
-                                     "-o", "ConnectTimeout=10"};
+                                     "-o", "ConnectTimeout=30"};
     if (auto user = lookup(vars, {"ansible_user", "ansible_ssh_user"}); !user.empty())
         argv.insert(argv.end(), {"-l", user});
     if (auto port = lookup(vars, {"ansible_port", "ansible_ssh_port"}); !port.empty())
