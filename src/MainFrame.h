@@ -17,6 +17,8 @@
 class wxTextCtrl;
 class wxAuiNotebook;
 class wxAuiNotebookEvent;
+class wxBookCtrlEvent;
+class wxTreebook;
 
 namespace magshell {
 
@@ -56,6 +58,13 @@ private:
     void openTerminal(const std::string& host, const std::string& command);
     void onTerminalExit(std::uint64_t id, const nlohmann::json& exit);
     TerminalTab* findTerminal(std::uint64_t id);
+    // The host's page in the host notebook (its own notebook of terminal tabs).
+    wxAuiNotebook* hostPage(const std::string& host, bool create);
+    void updateHostTab(const std::string& host);
+    void removeHostPageIfEmpty(const std::string& host);
+    void fitHostList();
+    void forgetTerminal(wxWindow* view);  // hangs up its session if still running
+    void focusCurrentTerminal();
     Connection* connectedConnection(const std::string& host);
     bool handleShortcut(const wxKeyEvent& event);
     void appendLog(const std::string& host, const wxString& text);
@@ -69,7 +78,9 @@ private:
     void onRunCommand(wxCommandEvent&);
     void onOpenShell(wxCommandEvent&);
     void onCloseTab(wxCommandEvent&);
-    void onNotebookPageClose(wxAuiNotebookEvent& event);
+    void onTerminalPageClose(wxAuiNotebookEvent& event);
+    void onTerminalPageClosed(wxAuiNotebookEvent& event);
+    void onHostPageChanged(wxBookCtrlEvent& event);
     void onTreeActivated(wxTreeEvent& event);
     void onTreeMenu(wxTreeEvent& event);
     void onTreeTooltip(wxTreeEvent& event);
@@ -78,7 +89,8 @@ private:
     Inventory inventory_;
     wxTreeCtrl* tree_ = nullptr;
     wxTextCtrl* log_ = nullptr;
-    wxAuiNotebook* notebook_ = nullptr;
+    wxTreebook* hostBook_ = nullptr;  // "Log", then one tab per host with terminals
+    std::map<std::string, wxAuiNotebook*> hostPages_;
     std::map<std::uint64_t, TerminalTab> terminals_;
     std::uint64_t nextTerminal_ = 1;
     wxString lastCommand_;

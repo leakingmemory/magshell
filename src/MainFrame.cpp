@@ -13,6 +13,7 @@
 #include <wx/statusbr.h>
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
+#include <wx/treebook.h>
 
 #include "TerminalView.h"
 
@@ -131,14 +132,20 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
         images->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
     tree_->AssignImageList(images);
 
-    notebook_ = new wxAuiNotebook(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                  wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
-    log_ = new wxTextCtrl(notebook_, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
+    // Hosts are listed down the left edge (readable, unlike rotated GTK side tabs)
+    // so the terminals keep their full height; each host's page holds its terminal tabs.
+    hostBook_ = new wxTreebook(splitter, wxID_ANY);
+    auto* tabImages = new wxImageList(iconSize.x, iconSize.y);
+    for (const auto& art : {wxART_REPORT_VIEW, wxART_NORMAL_FILE, wxART_GO_FORWARD,
+                            wxART_TICK_MARK, wxART_CROSS_MARK})
+        tabImages->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
+    hostBook_->AssignImageList(tabImages);  // same indices as Icon, IconGroup -> log
+    log_ = new wxTextCtrl(hostBook_, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
                           wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxTE_RICH2);
     log_->SetFont(wxFont(wxFontInfo().Family(wxFONTFAMILY_TELETYPE)));
-    notebook_->AddPage(log_, "Log");
+    hostBook_->AddPage(log_, "Log", true, IconGroup);
 
-    splitter->SplitVertically(tree_, notebook_, FromDIP(460));
+    splitter->SplitVertically(tree_, hostBook_, FromDIP(460));
 
     auto* sizer = new wxBoxSizer(wxVERTICAL);
     sizer->Add(splitter, 1, wxEXPAND);
@@ -153,7 +160,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
     Bind(wxEVT_MENU, &MainFrame::onOpenShell, this, ID_OpenShell);
     Bind(wxEVT_MENU, &MainFrame::onCloseTab, this, ID_CloseTab);
-    notebook_->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainFrame::onNotebookPageClose, this);
+    hostBook_->Bind(wxEVT_TREEBOOK_PAGE_CHANGED, &MainFrame::onHostPageChanged, this);
     tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, &MainFrame::onTreeActivated, this);
     tree_->Bind(wxEVT_TREE_ITEM_MENU, &MainFrame::onTreeMenu, this);
     tree_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &MainFrame::onTreeTooltip, this);
@@ -379,6 +386,7 @@ void MainFrame::onConnectionStateChanged(const std::string& host) {
         }
     }
     refreshHostItems(host);
+    updateHostTab(host);
     updateStatusText();
 }
 
@@ -416,16 +424,18 @@ void MainFrame::openTerminal(const std::string& host, const std::string& command
     }
 
     const std::uint64_t id = nextTerminal_++;
-    auto* view = new TerminalView(notebook_);
-    wxString what = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
-    if (what.length() > 32) what = what.Left(31) + wxString::FromUTF8("…");
-    const wxString title = wxString::FromUTF8(host) + ": " + what;
+    wxAuiNotebook* page = hostPage(host, true);
+    auto* view = new TerminalView(page);
+    wxString title = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
+    if (title.length() > 32) title = title.Left(31) + wxString::FromUTF8("…");
 
     TerminalTab& tab = terminals_[id];
     tab.host = host;
     tab.view = view;
     tab.title = title;
-    notebook_->AddPage(view, title, true);
+    page->AddPage(view, title, true);
+    // Show this host's page; with several hosts the last one opened stays in front.
+    hostBook_->ChangeSelection(static_cast<size_t>(hostBook_->FindPage(page)));
 
     // Keystrokes and size changes go to the session on the host.
     view->onInput = [this, id](const std::string& bytes) {
@@ -508,41 +518,118 @@ void MainFrame::onTerminalExit(std::uint64_t id, const json& exit) {
     }
     t->view->feed("\r\n\x1b[7m[" + std::string(status.utf8_string()) + "]\x1b[0m\r\n");
     t->view->setInputEnabled(false);
-    appendLog(t->host, t->title.AfterFirst(':').Trim(false) + ": " + status);
+    appendLog(t->host, t->title + ": " + status);
 
-    const int page = notebook_->GetPageIndex(t->view);
-    if (page != wxNOT_FOUND) notebook_->SetPageText(page, t->title + " [" + mark + "]");
+    if (wxAuiNotebook* page = hostPage(t->host, false)) {
+        const int index = page->GetPageIndex(t->view);
+        if (index != wxNOT_FOUND) page->SetPageText(index, t->title + " [" + mark + "]");
+    }
 }
 
-void MainFrame::onNotebookPageClose(wxAuiNotebookEvent& event) {
-    wxWindow* page = notebook_->GetPage(event.GetSelection());
-    if (page == log_) {
-        event.Veto();  // the log tab stays
-        return;
-    }
+wxAuiNotebook* MainFrame::hostPage(const std::string& host, bool create) {
+    if (const auto it = hostPages_.find(host); it != hostPages_.end()) return it->second;
+    if (!create) return nullptr;
+
+    auto* page = new wxAuiNotebook(hostBook_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                   wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
+    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainFrame::onTerminalPageClose, this);
+    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSED, &MainFrame::onTerminalPageClosed, this);
+    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, [this](wxAuiNotebookEvent& e) {
+        focusCurrentTerminal();
+        e.Skip();
+    });
+    // Host tabs are kept in name order after "Log".
+    const auto it = hostPages_.emplace(host, page).first;
+    const auto index = static_cast<size_t>(1 + std::distance(hostPages_.begin(), it));
+    hostBook_->InsertPage(index, page, wxString::FromUTF8(host), false, iconFor(stateOf(host)));
+    fitHostList();
+    return page;
+}
+
+void MainFrame::fitHostList() {
+    // The treebook sizes its list once; make it follow the longest host name.
+    CallAfter([this] {
+        hostBook_->GetTreeCtrl()->InvalidateBestSize();
+        hostBook_->SendSizeEvent();
+    });
+}
+
+void MainFrame::updateHostTab(const std::string& host) {
+    wxAuiNotebook* page = hostPage(host, false);
+    if (!page) return;
+    const int index = hostBook_->FindPage(page);
+    if (index != wxNOT_FOUND) hostBook_->SetPageImage(static_cast<size_t>(index), iconFor(stateOf(host)));
+}
+
+void MainFrame::removeHostPageIfEmpty(const std::string& host) {
+    wxAuiNotebook* page = hostPage(host, false);
+    if (!page || page->GetPageCount() > 0) return;
+    hostPages_.erase(host);
+    const int index = hostBook_->FindPage(page);
+    if (index != wxNOT_FOUND) hostBook_->DeletePage(static_cast<size_t>(index));
+    fitHostList();
+}
+
+void MainFrame::forgetTerminal(wxWindow* view) {
     for (auto it = terminals_.begin(); it != terminals_.end(); ++it) {
-        if (it->second.view != page) continue;
+        if (it->second.view != view) continue;
         // Like closing a terminal window: the remote program gets SIGHUP.
         if (it->second.running && it->second.session)
             if (Connection* c = connectedConnection(it->second.host)) c->ptyClose(it->second.session);
         terminals_.erase(it);
-        break;
+        return;
     }
+}
+
+void MainFrame::focusCurrentTerminal() {
+    // After the notebook has finished switching pages, or GTK moves focus again.
+    CallAfter([this] {
+        const int sel = hostBook_->GetSelection();
+        if (sel == wxNOT_FOUND) return;
+        auto* page = dynamic_cast<wxAuiNotebook*>(hostBook_->GetPage(static_cast<size_t>(sel)));
+        if (!page) return;
+        if (wxWindow* view = page->GetCurrentPage()) view->SetFocus();
+    });
+}
+
+void MainFrame::onHostPageChanged(wxBookCtrlEvent& event) {
+    focusCurrentTerminal();
+    event.Skip();
+}
+
+void MainFrame::onTerminalPageClose(wxAuiNotebookEvent& event) {
+    auto* page = static_cast<wxAuiNotebook*>(event.GetEventObject());
+    forgetTerminal(page->GetPage(static_cast<size_t>(event.GetSelection())));
     event.Skip();  // let the notebook delete the page
 }
 
+void MainFrame::onTerminalPageClosed(wxAuiNotebookEvent& event) {
+    // The host's last terminal is gone: drop its host tab too.
+    auto* page = static_cast<wxAuiNotebook*>(event.GetEventObject());
+    for (const auto& [host, p] : hostPages_)
+        if (p == page) {
+            CallAfter([this, host = host] { removeHostPageIfEmpty(host); });
+            break;
+        }
+    event.Skip();
+}
+
 void MainFrame::onCloseTab(wxCommandEvent&) {
-    const int sel = notebook_->GetSelection();
-    if (sel == wxNOT_FOUND || notebook_->GetPage(sel) == log_) return;
-    wxWindow* page = notebook_->GetPage(sel);
-    for (auto it = terminals_.begin(); it != terminals_.end(); ++it) {
-        if (it->second.view != page) continue;
-        if (it->second.running && it->second.session)
-            if (Connection* c = connectedConnection(it->second.host)) c->ptyClose(it->second.session);
-        terminals_.erase(it);
-        break;
-    }
-    notebook_->DeletePage(sel);
+    const int sel = hostBook_->GetSelection();
+    if (sel == wxNOT_FOUND) return;
+    auto* page = dynamic_cast<wxAuiNotebook*>(hostBook_->GetPage(static_cast<size_t>(sel)));
+    if (!page) return;  // the log
+    const int index = page->GetSelection();
+    if (index == wxNOT_FOUND) return;
+    forgetTerminal(page->GetPage(static_cast<size_t>(index)));
+    page->DeletePage(static_cast<size_t>(index));
+    for (const auto& [host, p] : hostPages_)
+        if (p == page) {
+            const std::string h = host;
+            removeHostPageIfEmpty(h);
+            break;
+        }
+    focusCurrentTerminal();
 }
 
 void MainFrame::onOpenShell(wxCommandEvent&) {
