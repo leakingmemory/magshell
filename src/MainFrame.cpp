@@ -54,9 +54,26 @@ wxString formatVars(const VarMap& vars) {
     return s;
 }
 
+// OS name with version. Rolling-release distros (e.g. Gentoo) have no version
+// in os-release, so fall back to the kernel version there.
+wxString describeOs(const json& info) {
+    wxString os = wxString::FromUTF8(info.value("os", "?"));
+    if (info.value("system", "") == "Linux" && os.find_first_of("0123456789") == wxString::npos) {
+        const std::string release = info.value("release", "");
+        os += ", kernel " + wxString::FromUTF8(release.substr(0, release.find('-')));
+    }
+    return os;
+}
+
+wxString describeLatency(const std::optional<std::chrono::milliseconds>& latency) {
+    if (!latency) return {};
+    return latency->count() < 1 ? wxString("<1 ms") : wxString::Format("%lld ms",
+                                                                    static_cast<long long>(latency->count()));
+}
+
 wxString describeInfo(const json& info) {
     if (!info.is_object()) return {};
-    return wxString::FromUTF8(info.value("os", "?")) + ", Python " +
+    return describeOs(info) + ", Python " +
            wxString::FromUTF8(info.value("python", "?")) + " (" +
            wxString::FromUTF8(info.value("executable", "?")) + "), user " +
            wxString::FromUTF8(info.value("user", "?"));
@@ -140,9 +157,8 @@ void MainFrame::loadInventory() {
     populateTree();
 
     const wxString path = wxString::FromUTF8(inventoryPath_.string());
-    SetTitle("magshell — " + path);
-    SetStatusText(wxString::Format("%zu hosts in %zu groups", inventory_.hostCount(),
-                                   inventory_.groupCount()));
+    SetTitle(wxString::FromUTF8("magshell — ") + path);
+    updateStatusText();
 
     if (!inventory_.warnings().empty()) {
         wxString msg;
@@ -201,11 +217,59 @@ void MainFrame::addGroupNode(const wxTreeItemId& parent, const std::string& grou
     path.erase(groupName);
 }
 
+wxString MainFrame::hostLabel(const std::string& host) const {
+    wxString label = wxString::FromUTF8(host);
+    const auto it = connections_.find(host);
+    if (it == connections_.end()) return label;
+    const Connection& conn = *it->second;
+
+    const wxString sep = wxString::FromUTF8("   —   ");
+    const wxString dot = wxString::FromUTF8("  ·  ");
+    switch (conn.state()) {
+    case ConnectionState::Disconnected: break;
+    case ConnectionState::Connecting: label += sep + wxString::FromUTF8("connecting…"); break;
+    case ConnectionState::Connected: {
+        const json info = conn.info();
+        label += sep + describeOs(info) + dot + "Python " +
+                 wxString::FromUTF8(info.value("python", "?"));
+        if (const wxString ping = describeLatency(conn.latency()); !ping.empty())
+            label += dot + ping;
+        break;
+    }
+    case ConnectionState::Failed: {
+        wxString why = wxString::FromUTF8(conn.detail());
+        if (why.length() > 70) why = why.Left(69) + wxString::FromUTF8("…");
+        label += sep + "failed: " + why;
+        break;
+    }
+    }
+    return label;
+}
+
 void MainFrame::refreshHostItems(const std::string& host) {
     const auto it = hostItems_.find(host);
     if (it == hostItems_.end()) return;
     const int icon = iconFor(stateOf(host));
-    for (const auto& item : it->second) tree_->SetItemImage(item, icon);
+    const wxString label = hostLabel(host);
+    for (const auto& item : it->second) {
+        tree_->SetItemImage(item, icon);
+        if (tree_->GetItemText(item) != label) tree_->SetItemText(item, label);
+    }
+}
+
+void MainFrame::updateStatusText() {
+    std::size_t connected = 0, failed = 0;
+    for (const auto& [host, conn] : connections_) {
+        const ConnectionState st = conn->state();
+        connected += st == ConnectionState::Connected;
+        failed += st == ConnectionState::Failed;
+    }
+    wxString text = wxString::Format("%zu hosts in %zu groups", inventory_.hostCount(),
+                                     inventory_.groupCount());
+    const wxString dot = wxString::FromUTF8("  ·  ");
+    if (connected) text += dot + wxString::Format("%zu connected", connected);
+    if (failed) text += dot + wxString::Format("%zu failed", failed);
+    SetStatusText(text);
 }
 
 std::vector<std::string> MainFrame::hostsUnder(const wxTreeItemId& item) const {
@@ -296,6 +360,7 @@ void MainFrame::onConnectionStateChanged(const std::string& host) {
         }
     }
     refreshHostItems(host);
+    updateStatusText();
 }
 
 void MainFrame::runCommand(const std::vector<std::string>& hosts) {
@@ -426,8 +491,11 @@ void MainFrame::onTreeTooltip(wxTreeEvent& event) {
         const ConnectionState st = stateOf(data->name);
         tip = wxString("state: ") + toString(st);
         if (const auto it = connections_.find(data->name); it != connections_.end()) {
-            if (st == ConnectionState::Connected)
+            if (st == ConnectionState::Connected) {
                 tip += "\n" + describeInfo(it->second->info());
+                if (const wxString ping = describeLatency(it->second->latency()); !ping.empty())
+                    tip += "\nping: " + ping;
+            }
             else if (st == ConnectionState::Failed)
                 tip += "\n" + wxString::FromUTF8(it->second->detail());
         }

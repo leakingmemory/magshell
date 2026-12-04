@@ -24,7 +24,7 @@ namespace magshell {
 namespace {
 
 constexpr const char* kNoPythonMarker = "MAGSHELL-NOPYTHON";
-constexpr auto kHelloTimeout = std::chrono::seconds(60);  // must exceed ssh ConnectTimeout
+constexpr auto kHelloTimeout = std::chrono::seconds(150);  // must exceed ssh ConnectTimeout
 constexpr auto kDisconnectGrace = std::chrono::seconds(3);
 
 // Stage 1: reads "<length>\n<agent source>" from stdin and runs it.
@@ -132,10 +132,16 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
     if (target[0] == '-') return fail("refusing host name starting with '-'");
 
     std::string ssh = lookup(vars, {"ansible_ssh_executable"});
-    std::vector<std::string> argv = {ssh.empty() ? "ssh" : expandUser(ssh),
-                                     "-T",
-                                     "-o", "BatchMode=yes",
-                                     "-o", "ConnectTimeout=30"};
+    std::vector<std::string> argv = {ssh.empty() ? "ssh" : expandUser(ssh), "-T"};
+    // ssh keeps the first value it sees for an option, so inventory-supplied
+    // arguments go before our defaults to be able to override them.
+    for (const char* k : {"ansible_ssh_common_args", "ansible_ssh_extra_args"})
+        for (auto& a : splitArgs(lookup(vars, {k}))) argv.push_back(std::move(a));
+    argv.insert(argv.end(), {"-o", "BatchMode=yes",
+                             "-o", "ConnectTimeout=120",
+                             // lets ssh itself notice a dead network path (15 s x 8 = 120 s, like the ping timeout)
+                             "-o", "ServerAliveInterval=15",
+                             "-o", "ServerAliveCountMax=8"});
     if (auto user = lookup(vars, {"ansible_user", "ansible_ssh_user"}); !user.empty())
         argv.insert(argv.end(), {"-l", user});
     if (auto port = lookup(vars, {"ansible_port", "ansible_ssh_port"}); !port.empty())
@@ -143,9 +149,6 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
     if (auto key = lookup(vars, {"ansible_ssh_private_key_file", "ansible_private_key_file"});
         !key.empty())
         argv.insert(argv.end(), {"-i", expandUser(key)});
-    for (const char* k : {"ansible_ssh_common_args", "ansible_ssh_extra_args"})
-        for (auto& a : splitArgs(lookup(vars, {k}))) argv.push_back(std::move(a));
-
     argv.push_back(target);
     // The remote login shell may be csh/tcsh (FreeBSD), so hand everything to sh.
     argv.push_back("/bin/sh -c '" + script + "'");
@@ -276,6 +279,50 @@ json Connection::info() const {
     return info_;
 }
 
+std::optional<std::chrono::milliseconds> Connection::latency() const {
+    std::lock_guard lock(mutex_);
+    return latency_;
+}
+
+void Connection::setKeepalive(std::chrono::milliseconds interval,
+                              std::chrono::milliseconds timeout) {
+    std::lock_guard lock(mutex_);
+    pingInterval_ = interval;
+    pingTimeout_ = timeout;
+}
+
+void Connection::notify() {
+    if (!silent_ && callbacks_.onStateChanged) callbacks_.onStateChanged();
+}
+
+bool Connection::keepalive() {
+    const auto now = Clock::now();
+    {
+        std::lock_guard lock(mutex_);
+        if (state_ != ConnectionState::Connected || disconnectRequested_) return false;
+        if (pingOutstanding_) {
+            if (now - pingSentAt_ <= pingTimeout_) return false;
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(pingTimeout_);
+            failReason_ = "agent stopped responding (no reply to ping within " +
+                          std::to_string(secs.count()) + " s)";
+            return true;
+        }
+        if (now - pingSentAt_ < pingInterval_) return false;
+        pingOutstanding_ = true;
+        pingSentAt_ = now;
+    }
+    request({{"op", "ping"}}, [this, now](const json& reply) {
+        if (!reply.value("ok", false)) return;  // connection is closing
+        {
+            std::lock_guard lock(mutex_);
+            pingOutstanding_ = false;
+            latency_ = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - now);
+        }
+        notify();
+    });
+    return false;
+}
+
 bool Connection::writeAll(const std::string& data) {
     std::lock_guard lock(writeMutex_);
     if (stdinFd_ < 0) return false;
@@ -297,7 +344,7 @@ void Connection::setState(ConnectionState state, std::string detail) {
         state_ = state;
         detail_ = std::move(detail);
     }
-    if (!silent_ && callbacks_.onStateChanged) callbacks_.onStateChanged();
+    notify();
 }
 
 void Connection::log(const std::string& line) {
@@ -401,6 +448,10 @@ void Connection::run() {
             }
         }
 
+        if (!termSent && keepalive()) {
+            terminateProcess();
+            termSent = true;
+        }
         if (!termSent) {
             bool timedOut = false, graceOver = false;
             {

@@ -8,6 +8,9 @@
 #include <optional>
 #include <thread>
 
+#include <csignal>
+#include <sys/types.h>
+
 #include "Connection.h"
 
 using namespace magshell;
@@ -109,6 +112,32 @@ int main() {
 
         c.disconnect();
         CHECK(waitFor(c, ConnectionState::Disconnected));
+    }
+
+    // Keepalive: latency gets measured, and a frozen agent is detected
+    {
+        std::string error;
+        auto argv = buildConnectCommand("local", {{"ansible_connection", "local"}}, &error);
+        Connection c(argv, logToStderr());
+        c.setKeepalive(std::chrono::milliseconds(200), std::chrono::milliseconds(1000));
+        c.start();
+        CHECK(waitFor(c, ConnectionState::Connected));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!c.latency() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(c.latency().has_value());
+
+        // Freeze the agent; the missed ping triggers SIGTERM, delivered once resumed.
+        const pid_t agent = c.info().value("pid", 0);
+        CHECK(agent > 0);
+        if (agent > 0) {
+            kill(agent, SIGSTOP);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+            kill(agent, SIGCONT);
+            CHECK(waitFor(c, ConnectionState::Failed));
+            CHECK(c.detail().find("not responding") != std::string::npos ||
+                  c.detail().find("stopped responding") != std::string::npos);
+        }
     }
 
     // No usable interpreter -> clear failure

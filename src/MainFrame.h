@@ -28,6 +28,8 @@ private:
     void addGroupNode(const wxTreeItemId& parent, const std::string& groupName,
                       std::set<std::string>& path);
     void refreshHostItems(const std::string& host);
+    wxString hostLabel(const std::string& host) const;
+    void updateStatusText();
 
     std::vector<std::string> hostsUnder(const wxTreeItemId& item) const;
     std::vector<std::string> selectedHosts() const;

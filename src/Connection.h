@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <sys/types.h>
 #include <thread>
@@ -50,9 +51,19 @@ public:
     ConnectionState state() const;
     std::string detail() const;    // failure reason, if any
     nlohmann::json info() const;   // system info from the agent's hello
+    // Round-trip time of the most recent keepalive ping, once one has completed.
+    std::optional<std::chrono::milliseconds> latency() const;
+
+    // While connected, the agent is pinged every `interval`; if a ping goes
+    // unanswered for `timeout` the connection is torn down as failed.
+    // onStateChanged also fires after each successful ping (latency update).
+    // Call before start(). Defaults: 15 s / 120 s.
+    void setKeepalive(std::chrono::milliseconds interval, std::chrono::milliseconds timeout);
 
 private:
     void run();
+    bool keepalive();  // returns true if the agent is unresponsive
+    void notify();
     void handleStdoutLine(const std::string& line);
     void setState(ConnectionState state, std::string detail = {});
     void log(const std::string& line);
@@ -73,6 +84,11 @@ private:
     pid_t pid_ = -1;
     bool disconnectRequested_ = false;
     std::chrono::steady_clock::time_point disconnectAt_;
+    std::chrono::milliseconds pingInterval_{15000};
+    std::chrono::milliseconds pingTimeout_{120000};
+    std::chrono::steady_clock::time_point pingSentAt_;  // epoch => ping right after hello
+    bool pingOutstanding_ = false;
+    std::optional<std::chrono::milliseconds> latency_;
 
     std::mutex writeMutex_;
     int stdinFd_ = -1;
