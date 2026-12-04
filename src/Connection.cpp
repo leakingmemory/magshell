@@ -49,6 +49,57 @@ std::string lookup(const VarMap& vars, std::initializer_list<const char*> keys) 
     return {};
 }
 
+std::string base64Encode(const std::string& in) {
+    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    std::size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const unsigned n = (static_cast<unsigned char>(in[i]) << 16) |
+                           (static_cast<unsigned char>(in[i + 1]) << 8) |
+                           static_cast<unsigned char>(in[i + 2]);
+        out += tbl[(n >> 18) & 63];
+        out += tbl[(n >> 12) & 63];
+        out += tbl[(n >> 6) & 63];
+        out += tbl[n & 63];
+    }
+    if (i < in.size()) {
+        unsigned n = static_cast<unsigned char>(in[i]) << 16;
+        if (i + 1 < in.size()) n |= static_cast<unsigned char>(in[i + 1]) << 8;
+        out += tbl[(n >> 18) & 63];
+        out += tbl[(n >> 12) & 63];
+        out += i + 1 < in.size() ? tbl[(n >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+std::string base64Decode(const std::string& in) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size() / 4 * 3);
+    unsigned buf = 0;
+    int bits = 0;
+    for (const char c : in) {
+        const int v = val(c);
+        if (v < 0) continue;  // padding / whitespace
+        buf = (buf << 6) | static_cast<unsigned>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((buf >> bits) & 0xFF);
+        }
+    }
+    return out;
+}
+
 std::string describeExit(int status) {
     if (WIFEXITED(status)) {
         const int code = WEXITSTATUS(status);
@@ -247,6 +298,65 @@ void Connection::terminateProcess() {
     if (pid_ > 0) kill(pid_, SIGTERM);
 }
 
+bool Connection::notifyAgent(const json& msg) {
+    if (state() != ConnectionState::Connected) return false;
+    return writeAll(msg.dump() + "\n");
+}
+
+std::int64_t Connection::openPty(const std::string& command, int rows, int cols,
+                                 PtyHandlers handlers) {
+    std::int64_t sid;
+    {
+        std::lock_guard lock(mutex_);
+        if (state_ != ConnectionState::Connected) return 0;
+        sid = nextSession_++;
+        sessions_[sid] = std::move(handlers);  // registered before any output can arrive
+    }
+    const json req = {{"op", "pty_open"}, {"session", sid},     {"command", command},
+                      {"rows", rows},     {"cols", cols},       {"term", "xterm-256color"}};
+    const bool sent = request(req, [this, sid](const json& reply) {
+        if (reply.value("ok", false)) return;
+        PtyHandlers h;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = sessions_.find(sid);
+            if (it == sessions_.end()) return;
+            h = std::move(it->second);
+            sessions_.erase(it);
+        }
+        if (h.onExit) h.onExit(json{{"error", reply.value("error", "could not start")}});
+    });
+    if (!sent) {
+        std::lock_guard lock(mutex_);
+        sessions_.erase(sid);
+        return 0;
+    }
+    return sid;
+}
+
+void Connection::ptyInput(std::int64_t session, const std::string& bytes) {
+    if (!bytes.empty())
+        notifyAgent({{"op", "pty_input"}, {"session", session}, {"data", base64Encode(bytes)}});
+}
+
+void Connection::ptyResize(std::int64_t session, int rows, int cols) {
+    notifyAgent({{"op", "pty_resize"}, {"session", session}, {"rows", rows}, {"cols", cols}});
+}
+
+void Connection::ptyClose(std::int64_t session) {
+    notifyAgent({{"op", "pty_close"}, {"session", session}});
+}
+
+void Connection::failSessions(const std::string& error) {
+    std::map<std::int64_t, PtyHandlers> sessions;
+    {
+        std::lock_guard lock(mutex_);
+        sessions.swap(sessions_);
+    }
+    for (auto& [sid, h] : sessions)
+        if (h.onExit) h.onExit(json{{"error", error}});
+}
+
 bool Connection::request(json req, Reply onReply) {
     std::int64_t id;
     {
@@ -392,6 +502,24 @@ void Connection::handleStdoutLine(const std::string& line) {
             }
         }
         if (cb) cb(msg);
+    } else if (type == "pty_output") {
+        std::function<void(std::string)> cb;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = sessions_.find(msg.value("session", std::int64_t{-1}));
+            if (it != sessions_.end()) cb = it->second.onOutput;
+        }
+        if (cb) cb(base64Decode(msg.value("data", "")));
+    } else if (type == "pty_exit") {
+        PtyHandlers h;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = sessions_.find(msg.value("session", std::int64_t{-1}));
+            if (it == sessions_.end()) return;
+            h = std::move(it->second);
+            sessions_.erase(it);
+        }
+        if (h.onExit) h.onExit(msg);
     } else if (type == "error") {
         log("agent: " + msg.value("error", line));
     } else {
@@ -495,6 +623,7 @@ void Connection::run() {
         requested = disconnectRequested_;
     }
     failPending("connection closed");
+    failSessions("connection closed");
 
     if (reason.empty() && requested) {
         setState(ConnectionState::Disconnected);

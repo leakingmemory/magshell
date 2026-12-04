@@ -30,11 +30,15 @@ target_include_directories(magshell_core
 target_link_libraries(magshell_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 target_compile_options(magshell_core PRIVATE -Wall -Wextra)
 
-find_package(wxWidgets 3.2 REQUIRED COMPONENTS core base)
+find_package(wxWidgets 3.2 REQUIRED COMPONENTS aui core base)
 include(${wxWidgets_USE_FILE})
 
-add_executable(magshell src/App.cpp src/MainFrame.cpp)
-target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES})
+# Terminal emulation (screen state, escape sequences, keyboard encoding).
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
+
+add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp)
+target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
 
 include(CTest)

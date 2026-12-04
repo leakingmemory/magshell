@@ -2,6 +2,7 @@
 
 #include <wx/aboutdlg.h>
 #include <wx/artprov.h>
+#include <wx/aui/auibook.h>
 #include <wx/filedlg.h>
 #include <wx/imaglist.h>
 #include <wx/log.h>
@@ -12,6 +13,8 @@
 #include <wx/statusbr.h>
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
+
+#include "TerminalView.h"
 
 using nlohmann::json;
 
@@ -25,6 +28,8 @@ enum {
     ID_Connect = wxID_HIGHEST + 1,
     ID_Disconnect,
     ID_RunCommand,
+    ID_OpenShell,
+    ID_CloseTab,
 };
 
 // Remembers what a tree item represents.
@@ -82,19 +87,25 @@ wxString describeInfo(const json& info) {
 }  // namespace
 
 MainFrame::MainFrame(std::filesystem::path inventoryPath)
-    : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(720, 760)),
+    : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(1280, 800)),
       inventoryPath_(std::move(inventoryPath)) {
     auto* fileMenu = new wxMenu;
-    fileMenu->Append(wxID_OPEN, "&Open Inventory...\tCtrl+O");
-    fileMenu->Append(wxID_REFRESH, "&Reload\tF5");
+    // Shortcuts use Ctrl+Shift so plain Ctrl/F-keys keep working inside terminals.
+    fileMenu->Append(wxID_OPEN, "&Open Inventory...\tCtrl+Shift+O");
+    fileMenu->Append(wxID_REFRESH, "&Reload Inventory\tCtrl+Shift+R");
     fileMenu->AppendSeparator();
     fileMenu->Append(wxID_EXIT);
 
     auto* hostMenu = new wxMenu;
-    hostMenu->Append(ID_Connect, "&Connect\tCtrl+K", "Connect to the selected host or group");
-    hostMenu->Append(ID_Disconnect, "&Disconnect\tCtrl+D");
-    hostMenu->Append(ID_RunCommand, "&Run Command...\tCtrl+E",
-                     "Run a shell command on the connected hosts in the selection");
+    hostMenu->Append(ID_Connect, "&Connect\tCtrl+Shift+K", "Connect to the selected host or group");
+    hostMenu->Append(ID_Disconnect, "&Disconnect\tCtrl+Shift+D");
+    hostMenu->AppendSeparator();
+    hostMenu->Append(ID_RunCommand, "&Run Command...\tCtrl+Shift+E",
+                     "Run a command in a terminal tab on each connected host in the selection");
+    hostMenu->Append(ID_OpenShell, "Open &Shell\tCtrl+Shift+T",
+                     "Open a login shell in a terminal tab on each connected host in the selection");
+    hostMenu->AppendSeparator();
+    hostMenu->Append(ID_CloseTab, "Close &Tab\tCtrl+Shift+W");
 
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
@@ -108,8 +119,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     auto* splitter = new wxSplitterWindow(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                                           wxSP_LIVE_UPDATE | wxSP_3D);
-    splitter->SetMinimumPaneSize(FromDIP(80));
-    splitter->SetSashGravity(0.6);
+    splitter->SetMinimumPaneSize(FromDIP(120));
+    splitter->SetSashGravity(0.0);  // extra width goes to the terminals
 
     tree_ = new wxTreeCtrl(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                            wxTR_DEFAULT_STYLE | wxTR_HIDE_ROOT);
@@ -120,11 +131,14 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
         images->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
     tree_->AssignImageList(images);
 
-    log_ = new wxTextCtrl(splitter, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
+    notebook_ = new wxAuiNotebook(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                  wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
+    log_ = new wxTextCtrl(notebook_, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
                           wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxTE_RICH2);
     log_->SetFont(wxFont(wxFontInfo().Family(wxFONTFAMILY_TELETYPE)));
+    notebook_->AddPage(log_, "Log");
 
-    splitter->SplitHorizontally(tree_, log_, FromDIP(-220));
+    splitter->SplitVertically(tree_, notebook_, FromDIP(460));
 
     auto* sizer = new wxBoxSizer(wxVERTICAL);
     sizer->Add(splitter, 1, wxEXPAND);
@@ -137,6 +151,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
+    Bind(wxEVT_MENU, &MainFrame::onOpenShell, this, ID_OpenShell);
+    Bind(wxEVT_MENU, &MainFrame::onCloseTab, this, ID_CloseTab);
+    notebook_->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainFrame::onNotebookPageClose, this);
     tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, &MainFrame::onTreeActivated, this);
     tree_->Bind(wxEVT_TREE_ITEM_MENU, &MainFrame::onTreeMenu, this);
     tree_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &MainFrame::onTreeTooltip, this);
@@ -145,8 +162,10 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 }
 
 MainFrame::~MainFrame() {
-    // Terminates every ssh process and joins its reader thread.
+    // Terminates every ssh process and joins its reader thread; their last
+    // callbacks are queued on this (still alive) frame and dropped with it.
     connections_.clear();
+    terminals_.clear();
 }
 
 // ---------------------------------------------------------------- inventory
@@ -363,6 +382,12 @@ void MainFrame::onConnectionStateChanged(const std::string& host) {
     updateStatusText();
 }
 
+Connection* MainFrame::connectedConnection(const std::string& host) {
+    const auto it = connections_.find(host);
+    if (it == connections_.end() || it->second->state() != ConnectionState::Connected) return nullptr;
+    return it->second.get();
+}
+
 void MainFrame::runCommand(const std::vector<std::string>& hosts) {
     std::vector<std::string> targets;
     for (const auto& h : hosts)
@@ -374,36 +399,159 @@ void MainFrame::runCommand(const std::vector<std::string>& hosts) {
     }
 
     wxTextEntryDialog dlg(this,
-                          wxString::Format("Shell command to run on %zu host(s):", targets.size()),
+                          wxString::Format("Command to run on %zu host(s), each in its own terminal tab:",
+                                           targets.size()),
                           "Run Command", lastCommand_);
     if (dlg.ShowModal() != wxID_OK || dlg.GetValue().Trim().empty()) return;
     lastCommand_ = dlg.GetValue();
     const std::string command = lastCommand_.utf8_string();
-
-    for (const auto& host : targets) {
-        appendLog(host, "$ " + lastCommand_);
-        const json req = {{"op", "exec"}, {"shell", command}};
-        const bool sent = connections_.at(host)->request(req, [this, host](const json& reply) {
-            CallAfter([this, host, reply] { showExecResult(host, reply); });
-        });
-        if (!sent) appendLog(host, "not connected");
-    }
+    for (const auto& host : targets) openTerminal(host, command);
 }
 
-void MainFrame::showExecResult(const std::string& host, const json& reply) {
-    if (!reply.value("ok", false)) {
-        appendLog(host, "error: " + wxString::FromUTF8(reply.value("error", "unknown error")));
+void MainFrame::openTerminal(const std::string& host, const std::string& command) {
+    Connection* conn = connectedConnection(host);
+    if (!conn) {
+        appendLog(host, "not connected");
         return;
     }
-    const json result = reply.value("result", json::object());
-    const std::string out = result.value("stdout", "");
-    const std::string err = result.value("stderr", "");
-    if (!out.empty()) appendLog(host, wxString::FromUTF8(out));
-    if (!err.empty()) appendLog(host, wxString::FromUTF8(err));
-    if (result.value("timed_out", false))
-        appendLog(host, "timed out");
-    else
-        appendLog(host, wxString::Format("exit status %d", result.value("rc", -1)));
+
+    const std::uint64_t id = nextTerminal_++;
+    auto* view = new TerminalView(notebook_);
+    wxString what = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
+    if (what.length() > 32) what = what.Left(31) + wxString::FromUTF8("…");
+    const wxString title = wxString::FromUTF8(host) + ": " + what;
+
+    TerminalTab& tab = terminals_[id];
+    tab.host = host;
+    tab.view = view;
+    tab.title = title;
+    notebook_->AddPage(view, title, true);
+
+    // Keystrokes and size changes go to the session on the host.
+    view->onInput = [this, id](const std::string& bytes) {
+        if (TerminalTab* t = findTerminal(id); t && t->running && t->session)
+            if (Connection* c = connectedConnection(t->host)) c->ptyInput(t->session, bytes);
+    };
+    view->onShortcut = [this](const wxKeyEvent& e) { return handleShortcut(e); };
+    view->onResize = [this, id](int rows, int cols) {
+        if (TerminalTab* t = findTerminal(id); t && t->running && t->session)
+            if (Connection* c = connectedConnection(t->host)) c->ptyResize(t->session, rows, cols);
+    };
+
+    // Output and exit arrive on the connection's thread; hop to the GUI thread.
+    // Tabs are looked up by id, so events for a closed tab are simply dropped.
+    PtyHandlers handlers;
+    handlers.onOutput = [this, id](std::string bytes) {
+        CallAfter([this, id, bytes = std::move(bytes)] {
+            if (TerminalTab* t = findTerminal(id)) t->view->feed(bytes);
+        });
+    };
+    handlers.onExit = [this, id](const json& exit) {
+        CallAfter([this, id, exit] { onTerminalExit(id, exit); });
+    };
+
+    tab.session = conn->openPty(command, view->rows(), view->cols(), std::move(handlers));
+    if (!tab.session) {
+        tab.running = false;
+        view->feed("\x1b[7m[not connected]\x1b[0m\r\n");
+        view->setInputEnabled(false);
+        return;
+    }
+    appendLog(host, "$ " + (command.empty() ? wxString("(login shell)") : wxString::FromUTF8(command)));
+    view->SetFocus();
+}
+
+bool MainFrame::handleShortcut(const wxKeyEvent& event) {
+    if (!event.RawControlDown() || !event.ShiftDown() || event.AltDown()) return false;
+    int id;
+    switch (event.GetKeyCode()) {
+    case 'K': id = ID_Connect; break;
+    case 'D': id = ID_Disconnect; break;
+    case 'E': id = ID_RunCommand; break;
+    case 'T': id = ID_OpenShell; break;
+    case 'W': id = ID_CloseTab; break;
+    case 'O': id = wxID_OPEN; break;
+    case 'R': id = wxID_REFRESH; break;
+    default: return false;
+    }
+    // Run after the key event has finished: Close Tab destroys the terminal
+    // whose key handler we're being called from.
+    CallAfter([this, id] {
+        wxCommandEvent cmd(wxEVT_MENU, id);
+        cmd.SetEventObject(this);
+        ProcessWindowEvent(cmd);
+    });
+    return true;
+}
+
+MainFrame::TerminalTab* MainFrame::findTerminal(std::uint64_t id) {
+    const auto it = terminals_.find(id);
+    return it == terminals_.end() ? nullptr : &it->second;
+}
+
+void MainFrame::onTerminalExit(std::uint64_t id, const json& exit) {
+    TerminalTab* t = findTerminal(id);
+    if (!t || !t->running) return;
+    t->running = false;
+
+    wxString status, mark;
+    if (exit.contains("error")) {
+        status = "error: " + wxString::FromUTF8(exit.value("error", "?"));
+        mark = "!";
+    } else if (exit.contains("signal")) {
+        status = wxString::Format("killed by signal %d", exit.value("signal", 0));
+        mark = wxString::Format("sig %d", exit.value("signal", 0));
+    } else {
+        const int rc = exit.value("rc", -1);
+        status = wxString::Format("exited with status %d", rc);
+        mark = wxString::Format("%d", rc);
+    }
+    t->view->feed("\r\n\x1b[7m[" + std::string(status.utf8_string()) + "]\x1b[0m\r\n");
+    t->view->setInputEnabled(false);
+    appendLog(t->host, t->title.AfterFirst(':').Trim(false) + ": " + status);
+
+    const int page = notebook_->GetPageIndex(t->view);
+    if (page != wxNOT_FOUND) notebook_->SetPageText(page, t->title + " [" + mark + "]");
+}
+
+void MainFrame::onNotebookPageClose(wxAuiNotebookEvent& event) {
+    wxWindow* page = notebook_->GetPage(event.GetSelection());
+    if (page == log_) {
+        event.Veto();  // the log tab stays
+        return;
+    }
+    for (auto it = terminals_.begin(); it != terminals_.end(); ++it) {
+        if (it->second.view != page) continue;
+        // Like closing a terminal window: the remote program gets SIGHUP.
+        if (it->second.running && it->second.session)
+            if (Connection* c = connectedConnection(it->second.host)) c->ptyClose(it->second.session);
+        terminals_.erase(it);
+        break;
+    }
+    event.Skip();  // let the notebook delete the page
+}
+
+void MainFrame::onCloseTab(wxCommandEvent&) {
+    const int sel = notebook_->GetSelection();
+    if (sel == wxNOT_FOUND || notebook_->GetPage(sel) == log_) return;
+    wxWindow* page = notebook_->GetPage(sel);
+    for (auto it = terminals_.begin(); it != terminals_.end(); ++it) {
+        if (it->second.view != page) continue;
+        if (it->second.running && it->second.session)
+            if (Connection* c = connectedConnection(it->second.host)) c->ptyClose(it->second.session);
+        terminals_.erase(it);
+        break;
+    }
+    notebook_->DeletePage(sel);
+}
+
+void MainFrame::onOpenShell(wxCommandEvent&) {
+    std::size_t opened = 0;
+    for (const auto& h : selectedHosts())
+        if (stateOf(h) == ConnectionState::Connected) openTerminal(h, {}), ++opened;
+    if (!opened)
+        wxMessageBox("None of the selected hosts are connected.", "Open Shell",
+                     wxOK | wxICON_INFORMATION, this);
 }
 
 void MainFrame::appendLog(const std::string& host, const wxString& text) {
@@ -473,11 +621,13 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_Disconnect, "&Disconnect")->Enable(busy);
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
     } else {
         menu.Append(ID_Connect, "&Connect All");
         menu.Append(ID_Disconnect, "&Disconnect All");
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command on Connected Hosts...");
+        menu.Append(ID_OpenShell, "Open &Shells on Connected Hosts");
     }
     PopupMenu(&menu);
 }

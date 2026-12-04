@@ -10,15 +10,27 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import base64
+import errno
+import fcntl
 import json
 import os
 import platform
+import pty
+import queue
 import signal
 import socket
+import struct
 import subprocess
+import termios
 import threading
+import warnings
 
-PROTOCOL_VERSION = 1
+# Python 3.12+ warns about fork() in a threaded process; pty sessions fork and
+# exec immediately, which is safe.
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+PROTOCOL_VERSION = 2
 
 _in = sys.stdin.buffer
 _out = sys.stdout.buffer
@@ -121,18 +133,232 @@ def op_exec(req):
     }
 
 
-OPS = {"ping": op_ping, "info": op_info, "exec": op_exec}
+def _user_shell():
+    try:
+        import pwd
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+        if shell and os.access(shell, os.X_OK):
+            return shell
+    except Exception:
+        pass
+    return "/bin/sh"
+
+
+def _reset_signals():
+    """Give the new session pristine signal state, like sshd does.
+
+    Ignored signals stay ignored across exec, and the agent may have inherited
+    some (Python ignores SIGPIPE; a background launch ignores SIGINT/SIGQUIT),
+    which would e.g. make Ctrl+C do nothing in the terminal.
+    """
+    if hasattr(signal, "valid_signals"):
+        sigs = signal.valid_signals()
+    else:
+        sigs = range(1, signal.NSIG)
+    for sig in sigs:
+        if sig in (signal.SIGKILL, signal.SIGSTOP):
+            continue
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError, RuntimeError):
+            pass
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
+class PtySession(object):
+    """A command (or login shell) running on its own pseudo-terminal."""
+
+    def __init__(self, sid, command, rows, cols, term):
+        self.sid = sid
+        shell = _user_shell()
+        if command:
+            argv = [shell, "-c", command]  # what `ssh host command` does
+        else:
+            argv = ["-" + os.path.basename(shell)]  # login shell, like plain `ssh host`
+        env = dict(os.environ)
+        env["TERM"] = term or "xterm-256color"
+
+        pid, fd = pty.fork()
+        if pid == 0:  # child: exec as fast as possible
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                _reset_signals()
+                try:
+                    os.chdir(os.path.expanduser("~"))
+                except OSError:
+                    pass
+                os.execve(shell, argv, env)
+            except BaseException as e:
+                try:
+                    os.write(2, ("magshell: cannot run %s: %s\r\n" % (shell, e)).encode())
+                except BaseException:
+                    pass
+            os._exit(127)
+
+        self.pid = pid
+        self.fd = fd
+        self.inbox = queue.Queue()
+        for target in (self._reader, self._writer):
+            t = threading.Thread(target=target)
+            t.daemon = True
+            t.start()
+
+    def _reader(self):
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                break  # EIO on Linux once the terminal is gone
+            if not data:
+                break  # EOF on FreeBSD
+            send({"type": "pty_output", "session": self.sid,
+                  "data": base64.b64encode(data).decode("ascii")})
+        _, status = os.waitpid(self.pid, 0)
+        self.inbox.put(None)
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        with _sessions_lock:
+            _sessions.pop(self.sid, None)
+        msg = {"type": "pty_exit", "session": self.sid}
+        if os.WIFSIGNALED(status):
+            msg["signal"] = os.WTERMSIG(status)
+        else:
+            msg["rc"] = os.WEXITSTATUS(status)
+        send(msg)
+
+    def _writer(self):
+        while True:
+            data = self.inbox.get()
+            if data is None:
+                return
+            while data:
+                try:
+                    n = os.write(self.fd, data)
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    return
+                data = data[n:]
+
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def signal(self, signum):
+        os.killpg(self.pid, signum)  # the child is a session (and group) leader
+
+    def _groups(self):
+        """The session leader's group plus the terminal's foreground job."""
+        groups = [self.pid]
+        try:
+            fg = os.tcgetpgrp(self.fd)
+            if fg > 0 and fg != self.pid:
+                groups.append(fg)
+        except OSError:
+            pass
+        return groups
+
+    def hangup(self):
+        """Like closing a terminal window: SIGHUP, then SIGKILL if ignored."""
+        groups = self._groups()
+        for pgid in groups:
+            try:
+                os.killpg(pgid, signal.SIGHUP)
+            except OSError:
+                pass
+
+        def force():
+            with _sessions_lock:
+                alive = _sessions.get(self.sid) is self
+            if alive:
+                for pgid in groups:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+        t = threading.Timer(5.0, force)
+        t.daemon = True
+        t.start()
+
+
+_sessions = {}
+_sessions_lock = threading.Lock()
+
+
+def _session(req):
+    with _sessions_lock:
+        s = _sessions.get(req.get("session"))
+    if s is None:
+        raise KeyError("no such session %r" % (req.get("session"),))
+    return s
+
+
+def op_pty_open(req):
+    sid = req["session"]
+    with _sessions_lock:
+        if sid in _sessions:
+            raise ValueError("session %r already exists" % (sid,))
+    s = PtySession(sid, req.get("command") or "", int(req.get("rows") or 24),
+                   int(req.get("cols") or 80), req.get("term"))
+    with _sessions_lock:
+        _sessions[sid] = s
+    return {"session": sid, "pid": s.pid}
+
+
+def op_pty_input(req):
+    _session(req).inbox.put(base64.b64decode(req["data"]))
+
+
+def op_pty_resize(req):
+    _session(req).resize(int(req["rows"]), int(req["cols"]))
+
+
+def op_pty_signal(req):
+    _session(req).signal(getattr(signal, "SIG" + str(req["signal"]).upper().replace("SIG", "")))
+
+
+def op_pty_close(req):
+    _session(req).hangup()
+
+
+OPS = {
+    "ping": op_ping,
+    "info": op_info,
+    "exec": op_exec,
+    "pty_open": op_pty_open,
+    "pty_input": op_pty_input,
+    "pty_resize": op_pty_resize,
+    "pty_signal": op_pty_signal,
+    "pty_close": op_pty_close,
+}
+
+# Handled on the main loop, in arrival order: keystrokes must not be reordered,
+# and a session must exist before input for it arrives. All of these are quick.
+INLINE_OPS = {"pty_open", "pty_input", "pty_resize", "pty_signal", "pty_close"}
 
 
 def handle(req):
+    # Requests without an id (e.g. keystrokes) get no reply; errors go to stderr.
     rid = req.get("id")
     try:
         op = OPS.get(req.get("op"))
         if op is None:
             raise ValueError("unknown op %r" % (req.get("op"),))
-        send({"type": "reply", "id": rid, "ok": True, "result": op(req)})
+        result = op(req)
+        if rid is not None:
+            send({"type": "reply", "id": rid, "ok": True, "result": result})
     except Exception as e:
-        send({"type": "reply", "id": rid, "ok": False, "error": "%s: %s" % (type(e).__name__, e)})
+        error = "%s: %s" % (type(e).__name__, e)
+        if rid is not None:
+            send({"type": "reply", "id": rid, "ok": False, "error": error})
+        else:
+            sys.stderr.write("magshell agent: %s failed: %s\n" % (req.get("op"), error))
+            sys.stderr.flush()
 
 
 def main():
@@ -146,14 +372,24 @@ def main():
         except ValueError as e:
             send({"type": "error", "error": "bad request: %s" % e})
             continue
-        t = threading.Thread(target=handle, args=(req,))
-        t.daemon = True
-        t.start()
+        if req.get("op") in INLINE_OPS:
+            handle(req)
+        else:
+            t = threading.Thread(target=handle, args=(req,))
+            t.daemon = True
+            t.start()
 
     # stdin closed: the client went away. Take any running commands with us.
     with _children_lock:
         for proc in list(_children):
             _kill_group(proc)
+    with _sessions_lock:
+        sessions = list(_sessions.values())
+    for s in sessions:
+        try:
+            os.killpg(s.pid, signal.SIGHUP)
+        except OSError:
+            pass
     os._exit(0)
 
 

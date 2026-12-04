@@ -22,6 +22,14 @@ enum class ConnectionState { Disconnected, Connecting, Connected, Failed };
 
 const char* toString(ConnectionState state);
 
+// Handlers for one pty session; invoked from the connection's reader thread.
+struct PtyHandlers {
+    std::function<void(std::string bytes)> onOutput;
+    // {"rc": n} or {"signal": n} when the program ends, {"error": "..."} if it
+    // could not start or the connection went away.
+    std::function<void(const nlohmann::json& exit)> onExit;
+};
+
 // Callbacks are invoked from the connection's reader thread.
 struct ConnectionCallbacks {
     std::function<void()> onStateChanged;
@@ -48,6 +56,14 @@ public:
     // Returns false if not connected.
     bool request(nlohmann::json req, Reply onReply);
 
+    // Starts `command` (or the user's login shell if empty) on a new
+    // pseudo-terminal on the host. Returns the session id, or 0 if not connected.
+    std::int64_t openPty(const std::string& command, int rows, int cols, PtyHandlers handlers);
+    void ptyInput(std::int64_t session, const std::string& bytes);
+    void ptyResize(std::int64_t session, int rows, int cols);
+    // Hangs up the session (SIGHUP, then SIGKILL after 5 s on the host).
+    void ptyClose(std::int64_t session);
+
     ConnectionState state() const;
     std::string detail() const;    // failure reason, if any
     nlohmann::json info() const;   // system info from the agent's hello
@@ -70,6 +86,8 @@ private:
     bool writeAll(const std::string& data);
     void terminateProcess();
     void failPending(const std::string& error);
+    void failSessions(const std::string& error);
+    bool notifyAgent(const nlohmann::json& msg);  // request without a reply
 
     std::vector<std::string> argv_;
     ConnectionCallbacks callbacks_;
@@ -81,6 +99,8 @@ private:
     nlohmann::json info_;
     std::map<std::int64_t, Reply> pending_;
     std::int64_t nextId_ = 1;
+    std::map<std::int64_t, PtyHandlers> sessions_;
+    std::int64_t nextSession_ = 1;
     pid_t pid_ = -1;
     bool disconnectRequested_ = false;
     std::chrono::steady_clock::time_point disconnectAt_;

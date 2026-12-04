@@ -140,6 +140,64 @@ int main() {
         }
     }
 
+    // Pty session: output, keyboard input, exit status; and hangup on close
+    {
+        std::string error;
+        auto argv = buildConnectCommand("local", {{"ansible_connection", "local"}}, &error);
+        Connection c(argv, logToStderr());
+        c.start();
+        CHECK(waitFor(c, ConnectionState::Connected));
+
+        std::mutex m;
+        std::condition_variable cv;
+        std::string output;
+        std::optional<json> exitInfo;
+        PtyHandlers h;
+        h.onOutput = [&](std::string bytes) {
+            std::lock_guard lock(m);
+            output += bytes;
+            cv.notify_all();
+        };
+        h.onExit = [&](const json& e) {
+            std::lock_guard lock(m);
+            exitInfo = e;
+            cv.notify_all();
+        };
+        const auto sid = c.openPty("tty >/dev/null && echo is-a-tty; stty size; read x; echo got:$x; exit 4",
+                                   30, 100, std::move(h));
+        CHECK(sid > 0);
+        {
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::seconds(10),
+                        [&] { return output.find("30 100") != std::string::npos; });
+        }
+        c.ptyInput(sid, "abc\r");
+        {
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::seconds(10), [&] { return exitInfo.has_value(); });
+            CHECK(output.find("is-a-tty") != std::string::npos);
+            CHECK(output.find("30 100") != std::string::npos);
+            CHECK(output.find("got:abc") != std::string::npos);
+            CHECK(exitInfo && exitInfo->value("rc", -1) == 4);
+        }
+
+        std::optional<json> hupExit;
+        PtyHandlers h2;
+        h2.onExit = [&](const json& e) {
+            std::lock_guard lock(m);
+            hupExit = e;
+            cv.notify_all();
+        };
+        const auto sid2 = c.openPty("sleep 30", 24, 80, std::move(h2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        c.ptyClose(sid2);
+        {
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::seconds(10), [&] { return hupExit.has_value(); });
+            CHECK(hupExit && hupExit->value("signal", 0) == SIGHUP);
+        }
+    }
+
     // No usable interpreter -> clear failure
     {
         Connection c({"/bin/sh", "-c", bootstrapScript({"magshell-no-such-python"})}, {});
