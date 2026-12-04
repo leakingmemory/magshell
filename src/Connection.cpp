@@ -24,6 +24,10 @@ namespace magshell {
 namespace {
 
 constexpr const char* kNoPythonMarker = "MAGSHELL-NOPYTHON";
+// Printed by the elevated loader before it reads the agent: the bytes of
+// "magshell" as a number, because the loader can't contain quotes.
+#define MAGSHELL_READY "7881694568245455980"
+constexpr const char* kReadyMarker = MAGSHELL_READY;
 constexpr auto kHelloTimeout = std::chrono::seconds(150);  // must exceed ssh ConnectTimeout
 constexpr auto kDisconnectGrace = std::chrono::seconds(3);
 
@@ -31,6 +35,29 @@ constexpr auto kDisconnectGrace = std::chrono::seconds(3);
 // Must not contain quotes, '$', '`', '\' or '!' (it is embedded in the bootstrap script).
 constexpr const char* kStage1 =
     "import sys;n=int(sys.stdin.buffer.readline());exec(sys.stdin.buffer.read(n))";
+// The same, announcing itself first: through sudo/su the agent may only be sent
+// once the password prompt (if any) has been answered.
+constexpr const char* kStage1Elevated =
+    "import sys;print(" MAGSHELL_READY ",flush=True);"
+    "n=int(sys.stdin.buffer.readline());exec(sys.stdin.buffer.read(n))";
+
+// User names and become methods end up in the shell script unquoted.
+bool isSafeWord(const std::string& s) {
+    if (s.empty() || s[0] == '-') return false;
+    for (const char c : s)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '-'))
+            return false;
+    return true;
+}
+
+// True if the unterminated output so far looks like a password prompt
+// ("Password:", "root's password: ", "[sudo] password for x:").
+bool isPasswordPrompt(const std::string& pending) {
+    std::size_t end = pending.size();
+    while (end > 0 && (pending[end - 1] == ' ' || pending[end - 1] == '\t')) --end;
+    static const std::string tail = "assword:";
+    return end >= tail.size() && pending.compare(end - tail.size(), tail.size(), tail) == 0;
+}
 
 bool isSafeInterpreter(const std::string& s) {
     if (s.empty() || s[0] == '-') return false;
@@ -130,7 +157,8 @@ const std::vector<std::string>& defaultInterpreters() {
     return list;
 }
 
-std::string bootstrapScript(const std::vector<std::string>& interpreters) {
+std::string bootstrapScript(const std::vector<std::string>& interpreters,
+                            const BecomeOptions& become) {
     // /usr/local/bin is where FreeBSD ports install Python; it may be missing
     // from PATH for non-interactive sessions.
     std::string s = "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin\"; for p in";
@@ -138,16 +166,35 @@ std::string bootstrapScript(const std::vector<std::string>& interpreters) {
         if (isSafeInterpreter(i)) s += " " + i;
     s += "; do if command -v \"$p\" >/dev/null 2>&1 && "
          "\"$p\" -c \"import sys;sys.exit(sys.version_info<(3,6))\" >/dev/null 2>&1; "
-         "then exec \"$p\" -I -c \"";
-    s += kStage1;
-    s += "\"; fi; done; echo ";
+         "then ";
+    if (!become.enabled) {
+        s += "exec \"$p\" -I -c \"";
+        s += kStage1;
+        s += "\"; ";
+    } else {
+        // The interpreter is found as the login user (PATH differs under su/sudo)
+        // and then started as the target user with its absolute path.
+        s += "p=$(command -v \"$p\"); m=" + (become.method.empty() ? "auto" : become.method) +
+             "; if [ $m = auto ]; then if [ \"$(uname -s)\" = FreeBSD ]; then m=su; else m=sudo; "
+             "fi; fi; ";
+        // su passes the command to the target user's shell (csh or sh on FreeBSD),
+        // which must parse it: double quotes only, nothing else special inside.
+        s += "if [ $m = su ]; then exec su " + become.user + " -c \"$p -I -c \\\"";
+        s += kStage1Elevated;
+        s += "\\\"\"; fi; ";
+        // -S: password from stdin (no terminal here); -p: a prompt we recognise.
+        s += "exec sudo -S -p Password: -u " + become.user + " \"$p\" -I -c \"";
+        s += kStage1Elevated;
+        s += "\"; ";
+    }
+    s += "fi; done; echo ";
     s += kNoPythonMarker;
     s += "; exit 127";
     return s;
 }
 
 std::vector<std::string> buildConnectCommand(const std::string& host, const VarMap& vars,
-                                             std::string* error) {
+                                             std::string* error, BecomeOptions become) {
     auto fail = [&](const std::string& msg) {
         if (error) *error = msg;
         return std::vector<std::string>{};
@@ -156,7 +203,8 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
     // Ansible variables may be Jinja templates; we can't evaluate those.
     for (const char* k : {"ansible_host", "ansible_ssh_host", "ansible_user", "ansible_ssh_user",
                           "ansible_port", "ansible_ssh_port", "ansible_connection",
-                          "ansible_python_interpreter", "ansible_ssh_private_key_file"}) {
+                          "ansible_python_interpreter", "ansible_ssh_private_key_file",
+                          "ansible_become_method", "ansible_become_user"}) {
         const auto it = vars.find(k);
         if (it != vars.end() && it->second.find("{{") != std::string::npos)
             return fail(std::string(k) + " uses a Jinja template, which is not supported");
@@ -170,7 +218,16 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
         interpreters.push_back(configured);
     }
     for (const auto& i : defaultInterpreters()) interpreters.push_back(i);
-    const std::string script = bootstrapScript(interpreters);
+
+    if (become.enabled) {
+        if (auto m = lookup(vars, {"ansible_become_method"}); !m.empty()) become.method = m;
+        if (auto u = lookup(vars, {"ansible_become_user"}); !u.empty()) become.user = u;
+        if (!become.method.empty() && become.method != "sudo" && become.method != "su")
+            return fail("unsupported become method '" + become.method + "' (sudo or su)");
+        if (!isSafeWord(become.user))
+            return fail("unsupported become user '" + become.user + "'");
+    }
+    const std::string script = bootstrapScript(interpreters, become);
 
     const std::string connection = lookup(vars, {"ansible_connection"});
     if (connection == "local") return {"/bin/sh", "-c", script};
@@ -274,8 +331,9 @@ void Connection::start() {
     stderrFd_ = err[0];
     setState(ConnectionState::Connecting);
 
-    // ssh buffers this until the remote loader reads it.
-    writeAll(std::to_string(kAgentSource.size()) + "\n" + std::string(kAgentSource));
+    // ssh buffers this until the remote loader reads it. Through sudo/su it has
+    // to wait: stdin carries the password first.
+    if (!elevate_) sendAgent();
 
     reader_ = std::thread(&Connection::run, this);
 }
@@ -291,6 +349,22 @@ void Connection::disconnect() {
         disconnectRequested_ = true;
         disconnectAt_ = Clock::now();
     }
+}
+
+void Connection::setElevation(std::string password) {
+    std::lock_guard lock(mutex_);
+    elevate_ = true;
+    password_ = std::move(password);
+}
+
+void Connection::wipePassword() {
+    std::lock_guard lock(mutex_);
+    std::fill(password_.begin(), password_.end(), '\0');
+    password_.clear();
+}
+
+void Connection::sendAgent() {
+    writeAll(std::to_string(kAgentSource.size()) + "\n" + std::string(kAgentSource));
 }
 
 void Connection::terminateProcess() {
@@ -531,6 +605,12 @@ void Connection::run() {
     std::string outBuf, errBuf;
     std::deque<std::string> recentErrors;
     bool outOpen = true, errOpen = true, termSent = false, sawHello = false;
+    bool elevate, agentSent, passwordSent = false;
+    {
+        std::lock_guard lock(mutex_);
+        elevate = elevate_;
+    }
+    agentSent = !elevate;
     const auto started = Clock::now();
     char buf[65536];
 
@@ -544,11 +624,22 @@ void Connection::run() {
         }
     };
     auto onOut = [&](const std::string& line) {
+        if (!agentSent && line == kReadyMarker) {
+            agentSent = true;
+            wipePassword();
+            log(passwordSent ? "authenticated, starting agent" : "starting agent");
+            sendAgent();
+            return;
+        }
         handleStdoutLine(line);
         if (state() == ConnectionState::Connected) sawHello = true;
     };
     auto onErr = [&](const std::string& line) {
         if (line.empty()) return;
+        if (!agentSent && passwordSent && line.find("Sorry") != std::string::npos) {
+            std::lock_guard lock(mutex_);
+            failReason_ = "incorrect password (" + line + ")";
+        }
         recentErrors.push_back(line);
         if (recentErrors.size() > 5) recentErrors.pop_front();
         log(line);
@@ -576,6 +667,28 @@ void Connection::run() {
             }
         }
 
+        // sudo prompts on stderr, su (OpenPAM without a terminal) on stdout; either
+        // way the prompt has no newline yet.
+        for (std::string* pending : {&outBuf, &errBuf}) {
+            if (agentSent || termSent || !isPasswordPrompt(*pending)) continue;
+            log(*pending);
+            pending->clear();
+            std::string password;
+            {
+                std::lock_guard lock(mutex_);
+                if (passwordSent) failReason_ = "incorrect password";
+                password = password_;
+            }
+            if (passwordSent) {  // asked again: the password was rejected
+                terminateProcess();
+                termSent = true;
+                break;
+            }
+            passwordSent = true;
+            writeAll(password + "\n");
+            std::fill(password.begin(), password.end(), '\0');
+        }
+
         if (!termSent && keepalive()) {
             terminateProcess();
             termSent = true;
@@ -599,6 +712,7 @@ void Connection::run() {
     if (!errBuf.empty()) onErr(errBuf);
     close(stdoutFd_);
     close(stderrFd_);
+    wipePassword();
 
     pid_t pid;
     {

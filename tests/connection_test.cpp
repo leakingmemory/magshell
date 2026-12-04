@@ -9,6 +9,8 @@
 #include <thread>
 
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <sys/types.h>
 
 #include "Connection.h"
@@ -58,7 +60,34 @@ static ConnectionCallbacks logToStderr() {
     return cb;
 }
 
-int main() {
+// Connects to the local host through the fake sudo/su; returns the final state.
+static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& password,
+                                   std::string* detail, json* info = nullptr) {
+    VarMap vars = {{"ansible_connection", "local"}};
+    vars.insert(extraVars.begin(), extraVars.end());
+    std::string error;
+    BecomeOptions become;
+    become.enabled = true;
+    auto argv = buildConnectCommand("local", vars, &error, become);
+    if (argv.empty()) {
+        *detail = error;
+        return ConnectionState::Failed;
+    }
+    Connection c(std::move(argv), logToStderr());
+    c.setElevation(password);
+    c.start();
+    waitFor(c, ConnectionState::Connected);
+    const auto st = c.state();
+    *detail = c.detail();
+    if (info) *info = c.info();
+    if (st == ConnectionState::Connected) {
+        const auto pong = roundTrip(c, {{"op", "ping"}});
+        CHECK(pong && pong->value("ok", false));
+    }
+    return st;
+}
+
+int main(int, char** argv0) {
     // Command construction for ssh hosts
     {
         std::string error;
@@ -204,6 +233,47 @@ int main() {
         c.start();
         CHECK(waitFor(c, ConnectionState::Failed));
         CHECK(c.detail().find("Python") != std::string::npos);
+    }
+
+    // Becoming another user through sudo/su answers the password prompt once.
+    {
+        // fake_become (built next to this test) acts as sudo or su by name.
+        const auto here = std::filesystem::absolute(argv0[0]).parent_path();
+        const auto bin = here / "fake-become";
+        std::filesystem::remove_all(bin);
+        std::filesystem::create_directories(bin);
+        for (const char* tool : {"sudo", "su"})
+            std::filesystem::create_symlink(here / "fake_become", bin / tool);
+        const std::string oldPath = std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin";
+        setenv("PATH", (bin.string() + ":" + oldPath).c_str(), 1);
+
+        std::string detail;
+        json info;
+        CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail, &info) ==
+              ConnectionState::Connected);
+        CHECK(info.is_object() && info.value("user", "") != "");
+        CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "wrong", &detail) ==
+              ConnectionState::Failed);
+        CHECK(detail.find("incorrect password") != std::string::npos);
+        CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail) ==
+              ConnectionState::Connected);
+        CHECK(becomeLocal({{"ansible_become_method", "su"}}, "wrong", &detail) ==
+              ConnectionState::Failed);
+        CHECK(detail.find("Sorry") != std::string::npos);
+        // Method chosen on the host: sudo on Linux.
+        CHECK(becomeLocal({}, "s3cret", &detail) == ConnectionState::Connected);
+        // No prompt at all (NOPASSWD): the agent starts right away.
+        setenv("FAKE_NOPASSWD", "1", 1);
+        CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "", &detail) ==
+              ConnectionState::Connected);
+        unsetenv("FAKE_NOPASSWD");
+        setenv("PATH", oldPath.c_str(), 1);
+
+        CHECK(becomeLocal({{"ansible_become_method", "doas"}}, "x", &detail) ==
+              ConnectionState::Failed);
+        CHECK(detail.find("become method") != std::string::npos);
+        CHECK(becomeLocal({{"ansible_become_user", "x;y"}}, "x", &detail) ==
+              ConnectionState::Failed);
     }
 
     if (failures == 0) std::cout << "all tests passed\n";

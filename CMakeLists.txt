@@ -50,5 +50,8 @@ if(BUILD_TESTING)
     # Runs the real bootstrap + agent through a local /bin/sh (needs python3 >= 3.6).
     add_executable(connection_test tests/connection_test.cpp)
     target_link_libraries(connection_test PRIVATE magshell_core)
+    # Stands in for sudo/su in the become tests.
+    add_executable(fake_become tests/fake_become.cpp)
+    add_dependencies(connection_test fake_become)
     add_test(NAME connection_test COMMAND connection_test)
 endif()

@@ -42,7 +42,10 @@ private:
     std::vector<std::string> selectedHosts() const;
     ConnectionState stateOf(const std::string& host) const;
 
-    void connectHost(const std::string& host);
+    // With a password, connects as superuser (sudo/su), reconnecting if the host
+    // is connected as the login user.
+    void connectHost(const std::string& host, const std::string* password = nullptr);
+    void endTerminals(const std::string& host, const std::string& why);
     void disconnectHost(const std::string& host);
     void runCommand(const std::vector<std::string>& hosts);
     void onConnectionStateChanged(const std::string& host);
@@ -74,6 +77,7 @@ private:
     void onQuit(wxCommandEvent&);
     void onAbout(wxCommandEvent&);
     void onConnect(wxCommandEvent&);
+    void onConnectSuperuser(wxCommandEvent&);
     void onDisconnect(wxCommandEvent&);
     void onRunCommand(wxCommandEvent&);
     void onOpenShell(wxCommandEvent&);
@@ -97,6 +101,7 @@ private:
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;
     std::map<std::string, ConnectionState> loggedState_;
+    std::set<std::string> elevated_;  // hosts whose connection runs as superuser
     std::map<std::string, std::vector<wxTreeItemId>> hostItems_;
 };
 

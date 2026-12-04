@@ -27,6 +27,7 @@ enum Icon { IconGroup, IconHost, IconConnecting, IconConnected, IconFailed };
 
 enum {
     ID_Connect = wxID_HIGHEST + 1,
+    ID_ConnectSuperuser,
     ID_Disconnect,
     ID_RunCommand,
     ID_OpenShell,
@@ -99,6 +100,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     auto* hostMenu = new wxMenu;
     hostMenu->Append(ID_Connect, "&Connect\tCtrl+Shift+K", "Connect to the selected host or group");
+    hostMenu->Append(ID_ConnectSuperuser, "Connect as &Superuser...\tCtrl+Shift+S",
+                     "Connect as root with sudo (Linux) or su (FreeBSD), using one password "
+                     "for all selected hosts");
     hostMenu->Append(ID_Disconnect, "&Disconnect\tCtrl+Shift+D");
     hostMenu->AppendSeparator();
     hostMenu->Append(ID_RunCommand, "&Run Command...\tCtrl+Shift+E",
@@ -156,6 +160,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onQuit, this, wxID_EXIT);
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
+    Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
     Bind(wxEVT_MENU, &MainFrame::onOpenShell, this, ID_OpenShell);
@@ -256,7 +261,9 @@ wxString MainFrame::hostLabel(const std::string& host) const {
     case ConnectionState::Connecting: label += sep + wxString::FromUTF8("connecting…"); break;
     case ConnectionState::Connected: {
         const json info = conn.info();
-        label += sep + describeOs(info) + dot + "Python " +
+        label += sep;
+        if (elevated_.count(host)) label += "as " + wxString::FromUTF8(info.value("user", "?")) + dot;
+        label += describeOs(info) + dot + "Python " +
                  wxString::FromUTF8(info.value("python", "?"));
         if (const wxString ping = describeLatency(conn.latency()); !ping.empty())
             label += dot + ping;
@@ -332,12 +339,17 @@ ConnectionState MainFrame::stateOf(const std::string& host) const {
     return it == connections_.end() ? ConnectionState::Disconnected : it->second->state();
 }
 
-void MainFrame::connectHost(const std::string& host) {
+void MainFrame::connectHost(const std::string& host, const std::string* password) {
     const ConnectionState st = stateOf(host);
-    if (st == ConnectionState::Connecting || st == ConnectionState::Connected) return;
+    if (st == ConnectionState::Connecting || st == ConnectionState::Connected) {
+        if (!password || elevated_.count(host)) return;
+        endTerminals(host, "reconnecting as superuser");  // the old connection goes away
+    }
 
     std::string error;
-    auto argv = buildConnectCommand(host, inventory_.effectiveVars(host), &error);
+    BecomeOptions become;
+    become.enabled = password != nullptr;
+    auto argv = buildConnectCommand(host, inventory_.effectiveVars(host), &error, become);
     if (argv.empty()) {
         appendLog(host, "cannot connect: " + wxString::FromUTF8(error));
         return;
@@ -346,6 +358,7 @@ void MainFrame::connectHost(const std::string& host) {
     // Log the transport command without the (long) remote bootstrap script.
     wxString shown;
     for (std::size_t i = 0; i + 1 < argv.size(); ++i) shown += wxString::FromUTF8(argv[i]) + " ";
+    if (password) shown += "(as superuser via sudo/su)";
     appendLog(host, shown.Trim());
 
     // Callbacks arrive on the connection's thread; hop to the GUI thread.
@@ -358,7 +371,20 @@ void MainFrame::connectHost(const std::string& host) {
     loggedState_.erase(host);
     auto& slot = connections_[host];
     slot = std::make_unique<Connection>(std::move(argv), std::move(cb));  // drops any old one
+    if (password) {
+        elevated_.insert(host);
+        slot->setElevation(*password);
+    } else {
+        elevated_.erase(host);
+    }
     slot->start();
+}
+
+void MainFrame::endTerminals(const std::string& host, const std::string& why) {
+    std::vector<std::uint64_t> ids;
+    for (const auto& [id, t] : terminals_)
+        if (t.host == host && t.running) ids.push_back(id);
+    for (const auto id : ids) onTerminalExit(id, json{{"error", why}});
 }
 
 void MainFrame::disconnectHost(const std::string& host) {
@@ -476,6 +502,7 @@ bool MainFrame::handleShortcut(const wxKeyEvent& event) {
     int id;
     switch (event.GetKeyCode()) {
     case 'K': id = ID_Connect; break;
+    case 'S': id = ID_ConnectSuperuser; break;
     case 'D': id = ID_Disconnect; break;
     case 'E': id = ID_RunCommand; break;
     case 'T': id = ID_OpenShell; break;
@@ -676,6 +703,38 @@ void MainFrame::onConnect(wxCommandEvent&) {
     for (const auto& h : selectedHosts()) connectHost(h);
 }
 
+void MainFrame::onConnectSuperuser(wxCommandEvent&) {
+    std::vector<std::string> hosts;
+    for (const auto& h : selectedHosts()) {
+        const ConnectionState st = stateOf(h);
+        const bool busy = st == ConnectionState::Connecting || st == ConnectionState::Connected;
+        if (!(busy && elevated_.count(h))) hosts.push_back(h);
+    }
+    if (hosts.empty()) {
+        wxMessageBox("The selected hosts are already connected as superuser.", "Connect as Superuser",
+                     wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+
+    wxString names;
+    for (std::size_t i = 0; i < hosts.size() && i < 5; ++i)
+        names += (i ? ", " : "") + wxString::FromUTF8(hosts[i]);
+    if (hosts.size() > 5) names += wxString::Format(wxString::FromUTF8(" and %zu more"), hosts.size() - 5);
+    wxPasswordEntryDialog dlg(
+        this,
+        wxString::Format("Password for %zu host(s): %s\n\n"
+                         "Used for every host: your own password for sudo (Linux),\n"
+                         "root's password for su (FreeBSD). Hosts connected as the\n"
+                         "login user are reconnected; their terminals are closed.",
+                         hosts.size(), names),
+        "Connect as Superuser");
+    if (dlg.ShowModal() != wxID_OK) return;
+    std::string password = dlg.GetValue().utf8_string();
+    dlg.SetValue(wxString());
+    for (const auto& h : hosts) connectHost(h, &password);
+    std::fill(password.begin(), password.end(), '\0');
+}
+
 void MainFrame::onDisconnect(wxCommandEvent&) {
     for (const auto& h : selectedHosts()) disconnectHost(h);
 }
@@ -705,12 +764,15 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         const ConnectionState st = stateOf(data->name);
         const bool busy = st == ConnectionState::Connecting || st == ConnectionState::Connected;
         menu.Append(ID_Connect, "&Connect")->Enable(!busy);
+        menu.Append(ID_ConnectSuperuser, "Connect as &Superuser...")
+            ->Enable(!(busy && elevated_.count(data->name)));
         menu.Append(ID_Disconnect, "&Disconnect")->Enable(busy);
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
     } else {
         menu.Append(ID_Connect, "&Connect All");
+        menu.Append(ID_ConnectSuperuser, "Connect All as &Superuser...");
         menu.Append(ID_Disconnect, "&Disconnect All");
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command on Connected Hosts...");

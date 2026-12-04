@@ -144,6 +144,22 @@ def _user_shell():
     return "/bin/sh"
 
 
+def _login_env(shell):
+    """The environment for a new session, with the identity of the user we run
+    as (like sshd/login set it): under su the agent inherits the invoking
+    user's HOME/USER/LOGNAME, which would put a root shell in their home."""
+    env = dict(os.environ)
+    try:
+        import pwd
+        pw = pwd.getpwuid(os.getuid())
+        env["HOME"] = pw.pw_dir
+        env["USER"] = env["LOGNAME"] = pw.pw_name
+    except Exception:
+        pass
+    env["SHELL"] = shell
+    return env
+
+
 def _reset_signals():
     """Give the new session pristine signal state, like sshd does.
 
@@ -176,7 +192,7 @@ class PtySession(object):
             argv = [shell, "-c", command]  # what `ssh host command` does
         else:
             argv = ["-" + os.path.basename(shell)]  # login shell, like plain `ssh host`
-        env = dict(os.environ)
+        env = _login_env(shell)
         env["TERM"] = term or "xterm-256color"
 
         pid, fd = pty.fork()
@@ -185,7 +201,7 @@ class PtySession(object):
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
                 _reset_signals()
                 try:
-                    os.chdir(os.path.expanduser("~"))
+                    os.chdir(env.get("HOME") or "/")
                 except OSError:
                     pass
                 os.execve(shell, argv, env)

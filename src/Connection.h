@@ -76,6 +76,13 @@ public:
     // Call before start(). Defaults: 15 s / 120 s.
     void setKeepalive(std::chrono::milliseconds interval, std::chrono::milliseconds timeout);
 
+    // For a command built with become.enabled: answers the first "Password:"
+    // prompt (from sudo/su) with `password` and sends the agent only once the
+    // elevated interpreter reports in. A second prompt fails the connection as
+    // an incorrect password. The password is wiped once it is no longer needed.
+    // Call before start().
+    void setElevation(std::string password);
+
 private:
     void run();
     bool keepalive();  // returns true if the agent is unresponsive
@@ -85,6 +92,8 @@ private:
     void log(const std::string& line);
     bool writeAll(const std::string& data);
     void terminateProcess();
+    void sendAgent();
+    void wipePassword();
     void failPending(const std::string& error);
     void failSessions(const std::string& error);
     bool notifyAgent(const nlohmann::json& msg);  // request without a reply
@@ -109,6 +118,8 @@ private:
     std::chrono::steady_clock::time_point pingSentAt_;  // epoch => ping right after hello
     bool pingOutstanding_ = false;
     std::optional<std::chrono::milliseconds> latency_;
+    bool elevate_ = false;
+    std::string password_;
 
     std::mutex writeMutex_;
     int stdinFd_ = -1;
@@ -118,21 +129,33 @@ private:
     std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
 };
 
+// Running the agent as another user (normally root), like Ansible's "become".
+struct BecomeOptions {
+    bool enabled = false;
+    // "sudo", "su", or empty to choose on the host: su on FreeBSD, sudo elsewhere.
+    // Overridden by the host's ansible_become_method.
+    std::string method;
+    std::string user = "root";  // overridden by ansible_become_user
+};
+
 // Python interpreters probed on the remote side, in order, after any
 // ansible_python_interpreter. Covers Gentoo/Ubuntu (python3) and FreeBSD
 // (/usr/local/bin/python3.X, often without a plain python3).
 const std::vector<std::string>& defaultInterpreters();
 
-// The POSIX sh script that finds a Python >= 3.6 and starts the agent loader.
+// The POSIX sh script that finds a Python >= 3.6 and starts the agent loader,
+// through sudo/su if `become` is enabled (method and user must already be validated).
 // Contains no single quotes, '!' or newlines, so it survives csh/tcsh login shells.
-std::string bootstrapScript(const std::vector<std::string>& interpreters);
+std::string bootstrapScript(const std::vector<std::string>& interpreters,
+                            const BecomeOptions& become = {});
 
 // Builds the argv used to reach `host` from its (effective) Ansible variables:
 // ansible_host, ansible_user, ansible_port, ansible_ssh_private_key_file,
 // ansible_ssh_common_args, ansible_ssh_extra_args, ansible_ssh_executable,
-// ansible_python_interpreter and ansible_connection (ssh or local).
+// ansible_python_interpreter and ansible_connection (ssh or local), plus
+// ansible_become_method/ansible_become_user when `become.enabled`.
 // Returns an empty vector and sets `error` if the host can't be reached this way.
 std::vector<std::string> buildConnectCommand(const std::string& host, const VarMap& vars,
-                                             std::string* error);
+                                             std::string* error, BecomeOptions become = {});
 
 }  // namespace magshell
