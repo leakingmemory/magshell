@@ -4,9 +4,11 @@
 #include <set>
 
 #include <wx/button.h>
+#include <wx/choicdlg.h>
 #include <wx/choice.h>
 #include <wx/clipbrd.h>
 #include <wx/listctrl.h>
+#include <wx/msgdlg.h>
 #include <wx/notebook.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
@@ -91,8 +93,11 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     auto* copy = new wxButton(this, wxID_COPY, "&Copy Public Key");
+    auto* remove = new wxButton(this, wxID_REMOVE, "Re&move Key...");
+    remove->SetToolTip("Comment out this key's lines in authorized_keys on the hosts you choose");
     auto* refresh = new wxButton(this, wxID_REFRESH, "&Refresh");
-    buttons->Add(copy);
+    buttons->Add(copy, 0, wxRIGHT, 6);
+    buttons->Add(remove);
     buttons->AddStretchSpacer();
     buttons->Add(refresh, 0, wxRIGHT, 6);
     buttons->Add(new wxButton(this, wxID_CLOSE));
@@ -109,6 +114,7 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
     keys_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { showDetail(); });
     keys_->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) { showDetail(); });
     copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { copySelectedKey(); });
+    remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { removeSelectedKey(); });
     refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         setLoading();
         if (onRefresh) onRefresh();
@@ -122,6 +128,11 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
 
 void KeysDialog::setLoading() {
     for (auto& [host, result] : results_) result.reset();
+    rebuild();
+}
+
+void KeysDialog::setLoading(const std::string& host) {
+    if (const auto it = results_.find(host); it != results_.end()) it->second.reset();
     rebuild();
 }
 
@@ -258,6 +269,7 @@ void KeysDialog::showDetail() {
     }
     detail_->Thaw();
     FindWindow(wxID_COPY)->Enable(key != nullptr);
+    FindWindow(wxID_REMOVE)->Enable(key != nullptr);
 }
 
 void KeysDialog::updateStatus() {
@@ -290,6 +302,70 @@ void KeysDialog::copySelectedKey() {
         wxTheClipboard->SetData(new wxTextDataObject(u(line)));
         wxTheClipboard->Close();
     }
+}
+
+}  // namespace magshell
+
+namespace magshell {
+
+void KeysDialog::removeSelectedKey() {
+    const KeyRow* key = selectedKey();
+    if (!key) return;
+
+    // Candidates: hosts that have the key (just the filtered host, if any).
+    const int f = filter_->GetSelection();
+    const std::string onlyHost = f > 0 ? hosts_[static_cast<std::size_t>(f - 1)] : std::string();
+    std::vector<CommentOut> edits;
+    wxArrayString labels;
+    wxString skipped;
+    for (const auto& host : hosts_) {
+        const auto on = key->onHost.find(host);
+        if (on == key->onHost.end() || (!onlyHost.empty() && host != onlyHost)) continue;
+        const auto& result = results_[host];
+        if (!result || !result->error.empty()) continue;
+        if (!result->utf8) {
+            skipped += "\n  " + u(host) + ": the file is not valid UTF-8; edit it by hand";
+            continue;
+        }
+        CommentOut edit;
+        edit.host = host;
+        edit.sha256 = result->sha256;
+        wxString lineList;
+        for (const auto& k : on->second) {
+            edit.lines.emplace_back(k.line, k.blob);
+            lineList += (lineList.empty() ? "" : ", ") + wxString::Format("%d", k.line);
+        }
+        edit.description = key->fingerprint;
+        if (const std::string c = key->commonComment(); !c.empty()) edit.description += " (" + c + ")";
+        wxString label = u(host) + "  (line" + (on->second.size() > 1 ? "s " : " ") + lineList + ")";
+        if (result->file.keys.size() == on->second.size())
+            label += wxString::FromUTF8("  — its only key: nobody can log in with a key afterwards");
+        labels.Add(label);
+        edits.push_back(std::move(edit));
+    }
+    if (edits.empty()) {
+        wxMessageBox("There is nothing to remove." + skipped, "Remove Key", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+
+    wxString message = "Comment out this key in authorized_keys on the checked hosts?\n\n" +
+                       keyKind(key->type, key->bits) + "  " + u(key->fingerprint) + "\n" +
+                       u(key->commonComment()) +
+                       wxString::FromUTF8("\n\nThe lines stay in the file, prefixed with "
+                                          "\u201c# disabled by magshell <date>:\u201d. If magshell "
+                                          "itself logs in with this key, new connections will fail.");
+    if (!skipped.empty()) message += "\n\nSkipped:" + skipped;
+    wxMultiChoiceDialog dlg(this, message, "Remove Key", labels);
+    wxArrayInt all;
+    for (std::size_t i = 0; i < labels.size(); ++i) all.Add(static_cast<int>(i));
+    dlg.SetSelections(all);
+    if (dlg.ShowModal() != wxID_OK) return;
+
+    std::vector<CommentOut> chosen;
+    for (const int i : dlg.GetSelections()) chosen.push_back(edits[static_cast<std::size_t>(i)]);
+    if (chosen.empty() || !onCommentOut) return;
+    for (const auto& e : chosen) setLoading(e.host);
+    onCommentOut(chosen);
 }
 
 }  // namespace magshell

@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 import base64
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import platform
@@ -20,6 +21,7 @@ import pty
 import queue
 import signal
 import socket
+import stat as stat_mod
 import struct
 import subprocess
 import termios
@@ -353,31 +355,120 @@ def op_pty_close(req):
 
 
 MAX_KEYS_FILE = 4 * 1024 * 1024
+_keys_lock = threading.Lock()  # one edit at a time
 
 
-def op_authorized_keys(req):
-    """The authorized_keys file of `user` (default: the user we run as), or
-    the file at `path` (for an AuthorizedKeysFile outside ~/.ssh)."""
+def _keys_path(req):
+    """(user name, path) of the authorized_keys file a request is about: that of
+    `user` (default: the user we run as), or the file at `path` (for an
+    AuthorizedKeysFile outside ~/.ssh)."""
     import pwd
     name = req.get("user")
     pw = pwd.getpwnam(name) if name else pwd.getpwuid(os.getuid())
-    path = req.get("path") or os.path.join(pw.pw_dir, ".ssh", "authorized_keys")
+    return pw.pw_name, req.get("path") or os.path.join(pw.pw_dir, ".ssh", "authorized_keys")
+
+
+def _read_keys_file(path):
+    with open(path, "rb") as f:
+        data = f.read(MAX_KEYS_FILE + 1)
+    if len(data) > MAX_KEYS_FILE:
+        raise ValueError("%s is larger than %d bytes" % (path, MAX_KEYS_FILE))
+    return data
+
+
+def op_authorized_keys(req):
+    user, path = _keys_path(req)
     try:
-        with open(path, "rb") as f:
-            data = f.read(MAX_KEYS_FILE + 1)
+        data = _read_keys_file(path)
     except (IOError, OSError) as e:
         if e.errno != errno.ENOENT:
             raise
-        return {"user": pw.pw_name, "path": path, "exists": False, "content": ""}
-    if len(data) > MAX_KEYS_FILE:
-        raise ValueError("%s is larger than %d bytes" % (path, MAX_KEYS_FILE))
-    return {"user": pw.pw_name, "path": path, "exists": True,
-            "content": data.decode("utf-8", "replace")}
+        return {"user": user, "path": path, "exists": False, "content": "",
+                "sha256": hashlib.sha256(b"").hexdigest(), "utf8": True}
+    try:
+        text, utf8 = data.decode("utf-8"), True
+    except UnicodeDecodeError:
+        text, utf8 = data.decode("utf-8", "replace"), False
+    # sha256 lets an edit check that the file is still what the client saw.
+    return {"user": user, "path": path, "exists": True, "content": text,
+            "sha256": hashlib.sha256(data).hexdigest(), "utf8": utf8}
+
+
+def _replace_file(path, data):
+    """Atomically replaces `path` (following symlinks) with `data`, keeping
+    its permissions and owner: sshd's StrictModes rejects a file that has
+    become group/world-writable or changed hands."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".authorized_keys.magshell-")
+    try:
+        os.fchmod(fd, stat_mod.S_IMODE(st.st_mode))
+        if os.geteuid() == 0 and (st.st_uid, st.st_gid) != (0, 0):
+            os.fchown(fd, st.st_uid, st.st_gid)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.rename(tmp, real)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(os.path.dirname(real), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def op_authorized_keys_comment(req):
+    """Comments out lines of an authorized_keys file, prefixing them with
+    `prefix`. Each entry of `lines` is {"line": n (1-based), "contains": text}
+    and the line must still contain that text (the key material). Refuses if
+    the file no longer hashes to `expect_sha256`, i.e. it changed after the
+    client read it."""
+    user, path = _keys_path(req)
+    with _keys_lock:
+        data = _read_keys_file(path)
+        if hashlib.sha256(data).hexdigest() != req["expect_sha256"]:
+            raise ValueError("%s has changed since it was read; refresh and try again" % path)
+        lines = data.split(b"\n")  # endings (\n, \r\n) are kept by splitting/joining on \n
+        prefix = req["prefix"].encode("utf-8")
+        if b"\n" in prefix or not prefix.lstrip().startswith(b"#"):
+            raise ValueError("prefix must be a single comment")
+        changed = 0
+        for entry in req["lines"]:
+            n = int(entry["line"])
+            if not 1 <= n <= len(lines):
+                raise ValueError("line %d is out of range" % n)
+            line = lines[n - 1]
+            if entry["contains"].encode("utf-8") not in line:
+                raise ValueError("line %d no longer holds that key" % n)
+            if line.lstrip().startswith(b"#"):
+                continue  # already commented out
+            lines[n - 1] = prefix + line
+            changed += 1
+        new = b"\n".join(lines)
+        if changed:
+            _replace_file(path, new)
+    return {"user": user, "path": path, "changed": changed,
+            "sha256": hashlib.sha256(new).hexdigest()}
 
 
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
+    "authorized_keys_comment": op_authorized_keys_comment,
     "info": op_info,
     "exec": op_exec,
     "pty_open": op_pty_open,

@@ -29,15 +29,27 @@ public:
         std::string user;
         std::string path;
         bool exists = false;
+        std::string sha256;  // of the file as read; edits are refused if it changed
+        bool utf8 = true;    // false: shown with replacement characters, not editable
         AuthorizedKeysFile file;
     };
-    // Marks every host as loading again (before a refresh).
+    // Marks every host (or one) as loading again, before re-reading.
     void setLoading();
+    void setLoading(const std::string& host);
     void setResult(const std::string& host, HostResult result);
 
     const std::vector<std::string>& hosts() const { return hosts_; }
 
     std::function<void()> onRefresh;  // re-read the files; results come via setResult
+
+    // Comment out a key's lines in one host's file.
+    struct CommentOut {
+        std::string host;
+        std::string sha256;  // the file as the dialog saw it
+        std::vector<std::pair<int, std::string>> lines;  // line number, key material on it
+        std::string description;  // for the log: fingerprint and comment
+    };
+    std::function<void(const std::vector<CommentOut>& edits)> onCommentOut;
 
 private:
     struct KeyRow {
@@ -56,6 +68,7 @@ private:
     void updateStatus();
     const KeyRow* selectedKey() const;
     void copySelectedKey();
+    void removeSelectedKey();
 
     std::vector<std::string> hosts_;
     std::map<std::string, std::optional<HostResult>> results_;  // nullopt: loading

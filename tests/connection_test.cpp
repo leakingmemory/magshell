@@ -11,6 +11,8 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <sys/types.h>
 
 #include "Connection.h"
@@ -233,6 +235,65 @@ int main(int, char** argv0) {
         c.start();
         CHECK(waitFor(c, ConnectionState::Failed));
         CHECK(c.detail().find("Python") != std::string::npos);
+    }
+
+    // authorized_keys: read, then comment out lines atomically
+    {
+        const auto dir = std::filesystem::absolute(argv0[0]).parent_path() / "keys-test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const auto file = dir / "authorized_keys";
+        const std::string ed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+        const std::string other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKD";
+        const std::string original = "# mine\n" + ed + " alice\r\n" + other + " bob\n" +
+                                     "no-pty " + ed + " alice again\n";
+        std::ofstream(file, std::ios::binary) << original;
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read |
+                                               std::filesystem::perms::owner_write |
+                                               std::filesystem::perms::group_read);
+
+        std::string error;
+        Connection c(buildConnectCommand("local", {{"ansible_connection", "local"}}, &error), logToStderr());
+        c.start();
+        CHECK(waitFor(c, ConnectionState::Connected));
+        const auto read = roundTrip(c, {{"op", "authorized_keys"}, {"path", file.string()}});
+        CHECK(read && read->value("ok", false));
+        const json res = read ? read->value("result", json::object()) : json::object();
+        CHECK(res.value("content", "") == original && res.value("utf8", false));
+        const std::string sha = res.value("sha256", "");
+        CHECK(sha.size() == 64);
+
+        const std::string blob = ed.substr(12);
+        auto comment = [&](const std::string& expect, json lines) {
+            return roundTrip(c, {{"op", "authorized_keys_comment"}, {"path", file.string()},
+                                 {"expect_sha256", expect}, {"prefix", "# disabled by test: "},
+                                 {"lines", std::move(lines)}});
+        };
+        // Wrong hash (file changed since read) and wrong line content are refused untouched.
+        auto r = comment(std::string(64, '0'), json::array({{{"line", 2}, {"contains", blob}}}));
+        CHECK(r && !r->value("ok", true) && r->value("error", "").find("changed") != std::string::npos);
+        r = comment(sha, json::array({{{"line", 3}, {"contains", blob}}}));
+        CHECK(r && !r->value("ok", true) && r->value("error", "").find("no longer") != std::string::npos);
+        auto slurp = [&] {
+            std::ifstream in(file, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        CHECK(slurp() == original);
+
+        r = comment(sha, json::array({{{"line", 2}, {"contains", blob}}, {{"line", 4}, {"contains", blob}}}));
+        CHECK(r && r->value("ok", false));
+        CHECK(r && (*r)["result"].value("changed", 0) == 2);
+        CHECK(slurp() == "# mine\n# disabled by test: " + ed + " alice\r\n" + other + " bob\n" +
+                             "# disabled by test: no-pty " + ed + " alice again\n");
+        const auto perms = std::filesystem::status(file).permissions();
+        CHECK(perms == (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                        std::filesystem::perms::group_read));
+        // No temporary files left behind.
+        CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+        // The old hash no longer matches.
+        r = comment(sha, json::array({{{"line", 3}, {"contains", other.substr(12)}}}));
+        CHECK(r && !r->value("ok", true));
+        c.disconnect();
     }
 
     // Becoming another user through sudo/su answers the password prompt once.

@@ -14,6 +14,7 @@
 
 #include "Connection.h"
 #include "Inventory.h"
+#include "KeysDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -24,7 +25,6 @@ class wxSimplebook;
 
 namespace magshell {
 
-class KeysDialog;
 class TerminalView;
 
 class MainFrame : public wxFrame {
@@ -91,7 +91,10 @@ private:
     void onQuit(wxCommandEvent&);
     void onAbout(wxCommandEvent&);
     void onListKeys(wxCommandEvent&);
-    void readKeys(std::uint64_t dialogId);
+    // Reads authorized_keys for the dialog's hosts (or just `only`).
+    void readKeys(std::uint64_t dialogId, const std::vector<std::string>* only = nullptr);
+    KeysDialog* keyDialog(std::uint64_t dialogId);
+    void commentOutKeys(std::uint64_t dialogId, const std::vector<KeysDialog::CommentOut>& edits);
     void onConnect(wxCommandEvent&);
     void onConnectSuperuser(wxCommandEvent&);
     void onDisconnect(wxCommandEvent&);

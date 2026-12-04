@@ -2,6 +2,7 @@
 
 #include <wx/aboutdlg.h>
 #include <wx/artprov.h>
+#include <wx/datetime.h>
 #include <wx/aui/auibook.h>
 #include <wx/filedlg.h>
 #include <wx/imaglist.h>
@@ -768,28 +769,32 @@ void MainFrame::onListKeys(wxCommandEvent&) {
     auto* dlg = new KeysDialog(this, what, hosts);
     keyDialogs_[id] = dlg;
     dlg->onRefresh = [this, id] { readKeys(id); };
+    dlg->onCommentOut = [this, id](const std::vector<KeysDialog::CommentOut>& edits) {
+        commentOutKeys(id, edits);
+    };
     dlg->Show();
     readKeys(id);
 }
 
-void MainFrame::readKeys(std::uint64_t dialogId) {
+KeysDialog* MainFrame::keyDialog(std::uint64_t dialogId) {
     const auto it = keyDialogs_.find(dialogId);
-    if (it == keyDialogs_.end() || !it->second) {
-        keyDialogs_.erase(dialogId);
-        return;
+    if (it == keyDialogs_.end()) return nullptr;
+    if (!it->second) {  // closed
+        keyDialogs_.erase(it);
+        return nullptr;
     }
+    return it->second;
+}
+
+void MainFrame::readKeys(std::uint64_t dialogId, const std::vector<std::string>* only) {
+    KeysDialog* dlg = keyDialog(dialogId);
+    if (!dlg) return;
     // Delivers on the GUI thread, if the dialog is still open.
     auto deliver = [this, dialogId](const std::string& host, KeysDialog::HostResult result) {
-        const auto d = keyDialogs_.find(dialogId);
-        if (d == keyDialogs_.end()) return;
-        if (!d->second) {
-            keyDialogs_.erase(d);
-            return;
-        }
-        d->second->setResult(host, std::move(result));
+        if (KeysDialog* d = keyDialog(dialogId)) d->setResult(host, std::move(result));
     };
 
-    for (const auto& host : it->second->hosts()) {
+    for (const auto& host : only ? *only : dlg->hosts()) {
         Connection* conn = connectedConnection(host);
         const bool sent = conn && conn->request({{"op", "authorized_keys"}}, [this, deliver, host](const json& reply) {
             // On the connection's thread: parse here, hand over on the GUI thread.
@@ -801,6 +806,8 @@ void MainFrame::readKeys(std::uint64_t dialogId) {
                 r.user = res.value("user", "");
                 r.path = res.value("path", "");
                 r.exists = res.value("exists", false);
+                r.sha256 = res.value("sha256", "");
+                r.utf8 = res.value("utf8", true);
                 r.file = parseAuthorizedKeys(res.value("content", ""));
             }
             CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
@@ -810,6 +817,40 @@ void MainFrame::readKeys(std::uint64_t dialogId) {
             r.error = "not connected";
             deliver(host, std::move(r));
         }
+    }
+}
+
+void MainFrame::commentOutKeys(std::uint64_t dialogId,
+                               const std::vector<KeysDialog::CommentOut>& edits) {
+    const wxString prefix = "# disabled by magshell " + wxDateTime::Now().FormatISODate() + ": ";
+    for (const auto& edit : edits) {
+        json lines = json::array();
+        for (const auto& [line, blob] : edit.lines) lines.push_back({{"line", line}, {"contains", blob}});
+        const json req = {{"op", "authorized_keys_comment"}, {"expect_sha256", edit.sha256},
+                          {"prefix", prefix.utf8_string()}, {"lines", lines}};
+        const std::string host = edit.host, what = edit.description;
+        // Logged and re-read on the GUI thread, so the dialog shows the result.
+        auto done = [this, dialogId, host, what](bool ok, const std::string& detail) {
+            appendLog(host, ok ? "commented out key " + wxString::FromUTF8(what) + " in " +
+                                     wxString::FromUTF8(detail)
+                               : "could not remove key " + wxString::FromUTF8(what) + ": " +
+                                     wxString::FromUTF8(detail));
+            if (!ok)
+                if (KeysDialog* d = keyDialog(dialogId))
+                    wxMessageBox(wxString::FromUTF8(host + ": " + detail), "Remove Key",
+                                 wxOK | wxICON_ERROR, d);
+            const std::vector<std::string> only{host};
+            readKeys(dialogId, &only);
+        };
+        Connection* conn = connectedConnection(host);
+        const bool sent = conn && conn->request(req, [this, done](const json& reply) {
+            const bool ok = reply.value("ok", false);
+            std::string detail =
+                ok ? reply["result"].value("path", "authorized_keys") : reply.value("error", "failed");
+            if (detail.rfind("ValueError: ", 0) == 0) detail.erase(0, 12);  // our own refusals
+            CallAfter([done, ok, detail] { done(ok, detail); });
+        });
+        if (!sent) done(false, "not connected");
     }
 }
 
