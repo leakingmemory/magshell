@@ -10,6 +10,7 @@
 
 #include <wx/frame.h>
 #include <wx/treectrl.h>
+#include <wx/weakref.h>
 
 #include "Connection.h"
 #include "Inventory.h"
@@ -17,11 +18,13 @@
 class wxTextCtrl;
 class wxAuiNotebook;
 class wxAuiNotebookEvent;
-class wxBookCtrlEvent;
-class wxTreebook;
+class wxImageList;
+class wxListView;
+class wxSimplebook;
 
 namespace magshell {
 
+class KeysDialog;
 class TerminalView;
 
 class MainFrame : public wxFrame {
@@ -50,23 +53,34 @@ private:
     void runCommand(const std::vector<std::string>& hosts);
     void onConnectionStateChanged(const std::string& host);
 
-    // One terminal tab running a command (or login shell) on a host.
+    // One terminal running the command (or a login shell) on one host.
     struct TerminalTab {
         std::string host;
+        std::uint64_t tab = 0;     // the CommandTab it belongs to
         std::int64_t session = 0;  // pty session id on that host's connection
         TerminalView* view = nullptr;
-        wxString title;
         bool running = true;
+        bool ok = false;           // exited with status 0
+        wxString mark;             // short exit status: "0", "sig 9", "!"
     };
-    void openTerminal(const std::string& host, const std::string& command);
+    // A notebook tab for one run of a command (or shell) on a set of hosts:
+    // a host list beside the selected host's terminal. Closing the tab ends
+    // every session in it; each run gets a new tab.
+    struct CommandTab {
+        wxWindow* page = nullptr;
+        wxListView* hosts = nullptr;  // row i <-> book page i <-> terminals[i]
+        wxSimplebook* book = nullptr;
+        wxString title;
+        std::vector<std::uint64_t> terminals;
+    };
+    void openCommandTab(const std::vector<std::string>& hosts, const std::string& command);
+    void startTerminal(std::uint64_t tabId, const std::string& host, const std::string& command);
     void onTerminalExit(std::uint64_t id, const nlohmann::json& exit);
+    void updateTabTitle(std::uint64_t tabId);
     TerminalTab* findTerminal(std::uint64_t id);
-    // The host's page in the host notebook (its own notebook of terminal tabs).
-    wxAuiNotebook* hostPage(const std::string& host, bool create);
-    void updateHostTab(const std::string& host);
-    void removeHostPageIfEmpty(const std::string& host);
-    void fitHostList();
-    void forgetTerminal(wxWindow* view);  // hangs up its session if still running
+    CommandTab* currentTab(std::uint64_t* id = nullptr);
+    void closeCommandTab(std::uint64_t tabId);  // hangs up its running sessions
+    void selectHostInTab(int delta);            // next/previous host in the current tab
     void focusCurrentTerminal();
     Connection* connectedConnection(const std::string& host);
     bool handleShortcut(const wxKeyEvent& event);
@@ -76,15 +90,15 @@ private:
     void onReload(wxCommandEvent&);
     void onQuit(wxCommandEvent&);
     void onAbout(wxCommandEvent&);
+    void onListKeys(wxCommandEvent&);
+    void readKeys(std::uint64_t dialogId);
     void onConnect(wxCommandEvent&);
     void onConnectSuperuser(wxCommandEvent&);
     void onDisconnect(wxCommandEvent&);
     void onRunCommand(wxCommandEvent&);
     void onOpenShell(wxCommandEvent&);
     void onCloseTab(wxCommandEvent&);
-    void onTerminalPageClose(wxAuiNotebookEvent& event);
-    void onTerminalPageClosed(wxAuiNotebookEvent& event);
-    void onHostPageChanged(wxBookCtrlEvent& event);
+    void onNotebookPageClose(wxAuiNotebookEvent& event);
     void onTreeActivated(wxTreeEvent& event);
     void onTreeMenu(wxTreeEvent& event);
     void onTreeTooltip(wxTreeEvent& event);
@@ -93,11 +107,16 @@ private:
     Inventory inventory_;
     wxTreeCtrl* tree_ = nullptr;
     wxTextCtrl* log_ = nullptr;
-    wxTreebook* hostBook_ = nullptr;  // "Log", then one tab per host with terminals
-    std::map<std::string, wxAuiNotebook*> hostPages_;
+    wxAuiNotebook* notebook_ = nullptr;  // one CommandTab per page
+    std::unique_ptr<wxImageList> statusImages_;  // shared by the tabs' host lists
+    std::map<std::uint64_t, CommandTab> tabs_;
+    std::uint64_t nextTab_ = 1;
     std::map<std::uint64_t, TerminalTab> terminals_;
     std::uint64_t nextTerminal_ = 1;
     wxString lastCommand_;
+    // Open key dialogs by id; replies arriving after a dialog closed are dropped.
+    std::map<std::uint64_t, wxWeakRef<KeysDialog>> keyDialogs_;
+    std::uint64_t nextKeyDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;
     std::map<std::string, ConnectionState> loggedState_;

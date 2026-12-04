@@ -5,16 +5,18 @@
 #include <wx/aui/auibook.h>
 #include <wx/filedlg.h>
 #include <wx/imaglist.h>
+#include <wx/listctrl.h>
 #include <wx/log.h>
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
+#include <wx/simplebook.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
 #include <wx/statusbr.h>
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
-#include <wx/treebook.h>
 
+#include "KeysDialog.h"
 #include "TerminalView.h"
 
 using nlohmann::json;
@@ -32,7 +34,13 @@ enum {
     ID_RunCommand,
     ID_OpenShell,
     ID_CloseTab,
+    ID_NextHost,
+    ID_ListKeys,
+    ID_PrevHost,
 };
+
+// Icons in the command tabs' host lists.
+enum StatusIcon { StatusRunning, StatusOk, StatusFailed };
 
 // Remembers what a tree item represents.
 class ItemData : public wxTreeItemData {
@@ -110,7 +118,14 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     hostMenu->Append(ID_OpenShell, "Open &Shell\tCtrl+Shift+T",
                      "Open a login shell in a terminal tab on each connected host in the selection");
     hostMenu->AppendSeparator();
-    hostMenu->Append(ID_CloseTab, "Close &Tab\tCtrl+Shift+W");
+    hostMenu->Append(ID_NextHost, "&Next Host in Tab\tCtrl+Shift+PgDn");
+    hostMenu->Append(ID_PrevHost, "&Previous Host in Tab\tCtrl+Shift+PgUp");
+    hostMenu->Append(ID_CloseTab, "Close &Tab\tCtrl+Shift+W",
+                     "Close the current tab, hanging up everything still running in it");
+
+    auto* keysMenu = new wxMenu;
+    keysMenu->Append(ID_ListKeys, "&List Authorized Keys...\tCtrl+Shift+A",
+                     "Show the keys in ~/.ssh/authorized_keys on the selected connected hosts");
 
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
@@ -118,6 +133,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     auto* menuBar = new wxMenuBar;
     menuBar->Append(fileMenu, "&File");
     menuBar->Append(hostMenu, "&Host");
+    menuBar->Append(keysMenu, "&Keys");
     menuBar->Append(helpMenu, "&Help");
     SetMenuBar(menuBar);
     CreateStatusBar();
@@ -127,7 +143,13 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     splitter->SetMinimumPaneSize(FromDIP(120));
     splitter->SetSashGravity(0.0);  // extra width goes to the terminals
 
-    tree_ = new wxTreeCtrl(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+    // Left: the inventory above the log.
+    auto* left = new wxSplitterWindow(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                      wxSP_LIVE_UPDATE | wxSP_3D);
+    left->SetMinimumPaneSize(FromDIP(60));
+    left->SetSashGravity(1.0);  // extra height goes to the inventory
+
+    tree_ = new wxTreeCtrl(left, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                            wxTR_DEFAULT_STYLE | wxTR_HIDE_ROOT);
     const wxSize iconSize = FromDIP(wxSize(16, 16));
     auto* images = new wxImageList(iconSize.x, iconSize.y);
@@ -136,20 +158,19 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
         images->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
     tree_->AssignImageList(images);
 
-    // Hosts are listed down the left edge (readable, unlike rotated GTK side tabs)
-    // so the terminals keep their full height; each host's page holds its terminal tabs.
-    hostBook_ = new wxTreebook(splitter, wxID_ANY);
-    auto* tabImages = new wxImageList(iconSize.x, iconSize.y);
-    for (const auto& art : {wxART_REPORT_VIEW, wxART_NORMAL_FILE, wxART_GO_FORWARD,
-                            wxART_TICK_MARK, wxART_CROSS_MARK})
-        tabImages->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
-    hostBook_->AssignImageList(tabImages);  // same indices as Icon, IconGroup -> log
-    log_ = new wxTextCtrl(hostBook_, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
+    log_ = new wxTextCtrl(left, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
                           wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxTE_RICH2);
-    log_->SetFont(wxFont(wxFontInfo().Family(wxFONTFAMILY_TELETYPE)));
-    hostBook_->AddPage(log_, "Log", true, IconGroup);
+    log_->SetFont(wxFont(wxFontInfo(9).Family(wxFONTFAMILY_TELETYPE)));
+    left->SplitHorizontally(tree_, log_, -FromDIP(220));
 
-    splitter->SplitVertically(tree_, hostBook_, FromDIP(460));
+    // Right: one tab per command run.
+    notebook_ = new wxAuiNotebook(splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                  wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
+    statusImages_ = std::make_unique<wxImageList>(iconSize.x, iconSize.y);
+    for (const auto& art : {wxART_GO_FORWARD, wxART_TICK_MARK, wxART_CROSS_MARK})
+        statusImages_->Add(wxArtProvider::GetBitmap(art, wxART_OTHER, iconSize));
+
+    splitter->SplitVertically(left, notebook_, FromDIP(460));
 
     auto* sizer = new wxBoxSizer(wxVERTICAL);
     sizer->Add(splitter, 1, wxEXPAND);
@@ -160,12 +181,19 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onQuit, this, wxID_EXIT);
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
+    Bind(wxEVT_MENU, &MainFrame::onListKeys, this, ID_ListKeys);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
     Bind(wxEVT_MENU, &MainFrame::onOpenShell, this, ID_OpenShell);
     Bind(wxEVT_MENU, &MainFrame::onCloseTab, this, ID_CloseTab);
-    hostBook_->Bind(wxEVT_TREEBOOK_PAGE_CHANGED, &MainFrame::onHostPageChanged, this);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { selectHostInTab(+1); }, ID_NextHost);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { selectHostInTab(-1); }, ID_PrevHost);
+    notebook_->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainFrame::onNotebookPageClose, this);
+    notebook_->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, [this](wxAuiNotebookEvent& e) {
+        focusCurrentTerminal();
+        e.Skip();
+    });
     tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, &MainFrame::onTreeActivated, this);
     tree_->Bind(wxEVT_TREE_ITEM_MENU, &MainFrame::onTreeMenu, this);
     tree_->Bind(wxEVT_TREE_ITEM_GETTOOLTIP, &MainFrame::onTreeTooltip, this);
@@ -178,6 +206,7 @@ MainFrame::~MainFrame() {
     // callbacks are queued on this (still alive) frame and dropped with it.
     connections_.clear();
     terminals_.clear();
+    tabs_.clear();
 }
 
 // ---------------------------------------------------------------- inventory
@@ -412,7 +441,6 @@ void MainFrame::onConnectionStateChanged(const std::string& host) {
         }
     }
     refreshHostItems(host);
-    updateHostTab(host);
     updateStatusText();
 }
 
@@ -433,35 +461,69 @@ void MainFrame::runCommand(const std::vector<std::string>& hosts) {
     }
 
     wxTextEntryDialog dlg(this,
-                          wxString::Format("Command to run on %zu host(s), each in its own terminal tab:",
+                          wxString::Format("Command to run on %zu host(s), in a new tab:",
                                            targets.size()),
                           "Run Command", lastCommand_);
     if (dlg.ShowModal() != wxID_OK || dlg.GetValue().Trim().empty()) return;
     lastCommand_ = dlg.GetValue();
-    const std::string command = lastCommand_.utf8_string();
-    for (const auto& host : targets) openTerminal(host, command);
+    openCommandTab(targets, lastCommand_.utf8_string());
 }
 
-void MainFrame::openTerminal(const std::string& host, const std::string& command) {
-    Connection* conn = connectedConnection(host);
-    if (!conn) {
-        appendLog(host, "not connected");
-        return;
-    }
+void MainFrame::openCommandTab(const std::vector<std::string>& hosts, const std::string& command) {
+    const std::uint64_t tabId = nextTab_++;
+    CommandTab& tab = tabs_[tabId];
 
+    auto* page = new wxSplitterWindow(notebook_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                      wxSP_LIVE_UPDATE | wxSP_3D);
+    page->SetMinimumPaneSize(FromDIP(80));
+    page->SetSashGravity(0.0);
+    tab.page = page;
+    tab.hosts = new wxListView(page, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                               wxLC_REPORT | wxLC_SINGLE_SEL);
+    tab.hosts->SetImageList(statusImages_.get(), wxIMAGE_LIST_SMALL);
+    tab.hosts->AppendColumn("Host");
+    tab.hosts->AppendColumn("Status");
+    tab.book = new wxSimplebook(page);
+    page->SplitVertically(tab.hosts, tab.book, FromDIP(200));
+
+    tab.title = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
+    if (tab.title.length() > 32) tab.title = tab.title.Left(31) + wxString::FromUTF8("…");
+    notebook_->AddPage(page, tab.title, true);
+
+    for (const auto& host : hosts) startTerminal(tabId, host, command);
+    tab.hosts->SetColumnWidth(0, wxLIST_AUTOSIZE);
+    tab.hosts->SetColumnWidth(0, std::max(tab.hosts->GetColumnWidth(0), FromDIP(80)));
+    tab.hosts->SetColumnWidth(1, FromDIP(90));
+    // Just wide enough for both columns, up to a third of the tab.
+    const int listWidth = tab.hosts->GetColumnWidth(0) + tab.hosts->GetColumnWidth(1) + FromDIP(8);
+    page->SetSashPosition(std::min(listWidth, notebook_->GetClientSize().x / 3));
+
+    tab.hosts->Bind(wxEVT_LIST_ITEM_SELECTED, [this, tabId](wxListEvent& e) {
+        const auto it = tabs_.find(tabId);
+        if (it == tabs_.end()) return;
+        it->second.book->ChangeSelection(static_cast<size_t>(e.GetIndex()));
+        focusCurrentTerminal();
+    });
+    if (!tab.terminals.empty()) tab.hosts->Select(0);
+    updateTabTitle(tabId);
+    focusCurrentTerminal();
+}
+
+void MainFrame::startTerminal(std::uint64_t tabId, const std::string& host,
+                              const std::string& command) {
+    CommandTab& ct = tabs_.at(tabId);
     const std::uint64_t id = nextTerminal_++;
-    wxAuiNotebook* page = hostPage(host, true);
-    auto* view = new TerminalView(page);
-    wxString title = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
-    if (title.length() > 32) title = title.Left(31) + wxString::FromUTF8("…");
+    auto* view = new TerminalView(ct.book);
+    ct.book->AddPage(view, wxString::FromUTF8(host));
+    const long row = ct.hosts->InsertItem(ct.hosts->GetItemCount(), wxString::FromUTF8(host),
+                                          StatusRunning);
+    ct.hosts->SetItem(row, 1, "running");
+    ct.terminals.push_back(id);
 
-    TerminalTab& tab = terminals_[id];
-    tab.host = host;
-    tab.view = view;
-    tab.title = title;
-    page->AddPage(view, title, true);
-    // Show this host's page; with several hosts the last one opened stays in front.
-    hostBook_->ChangeSelection(static_cast<size_t>(hostBook_->FindPage(page)));
+    TerminalTab& t = terminals_[id];
+    t.host = host;
+    t.tab = tabId;
+    t.view = view;
 
     // Keystrokes and size changes go to the session on the host.
     view->onInput = [this, id](const std::string& bytes) {
@@ -475,7 +537,7 @@ void MainFrame::openTerminal(const std::string& host, const std::string& command
     };
 
     // Output and exit arrive on the connection's thread; hop to the GUI thread.
-    // Tabs are looked up by id, so events for a closed tab are simply dropped.
+    // Terminals are looked up by id, so events for a closed tab are simply dropped.
     PtyHandlers handlers;
     handlers.onOutput = [this, id](std::string bytes) {
         CallAfter([this, id, bytes = std::move(bytes)] {
@@ -486,15 +548,13 @@ void MainFrame::openTerminal(const std::string& host, const std::string& command
         CallAfter([this, id, exit] { onTerminalExit(id, exit); });
     };
 
-    tab.session = conn->openPty(command, view->rows(), view->cols(), std::move(handlers));
-    if (!tab.session) {
-        tab.running = false;
-        view->feed("\x1b[7m[not connected]\x1b[0m\r\n");
-        view->setInputEnabled(false);
+    Connection* conn = connectedConnection(host);
+    t.session = conn ? conn->openPty(command, view->rows(), view->cols(), std::move(handlers)) : 0;
+    if (!t.session) {
+        onTerminalExit(id, json{{"error", "not connected"}});
         return;
     }
     appendLog(host, "$ " + (command.empty() ? wxString("(login shell)") : wxString::FromUTF8(command)));
-    view->SetFocus();
 }
 
 bool MainFrame::handleShortcut(const wxKeyEvent& event) {
@@ -503,12 +563,15 @@ bool MainFrame::handleShortcut(const wxKeyEvent& event) {
     switch (event.GetKeyCode()) {
     case 'K': id = ID_Connect; break;
     case 'S': id = ID_ConnectSuperuser; break;
+    case 'A': id = ID_ListKeys; break;
     case 'D': id = ID_Disconnect; break;
     case 'E': id = ID_RunCommand; break;
     case 'T': id = ID_OpenShell; break;
     case 'W': id = ID_CloseTab; break;
     case 'O': id = wxID_OPEN; break;
     case 'R': id = wxID_REFRESH; break;
+    case WXK_PAGEDOWN: case WXK_NUMPAD_PAGEDOWN: id = ID_NextHost; break;
+    case WXK_PAGEUP: case WXK_NUMPAD_PAGEUP: id = ID_PrevHost; break;
     default: return false;
     }
     // Run after the key event has finished: Close Tab destroys the terminal
@@ -531,141 +594,127 @@ void MainFrame::onTerminalExit(std::uint64_t id, const json& exit) {
     if (!t || !t->running) return;
     t->running = false;
 
-    wxString status, mark;
+    wxString status;
     if (exit.contains("error")) {
         status = "error: " + wxString::FromUTF8(exit.value("error", "?"));
-        mark = "!";
+        t->mark = "!";
     } else if (exit.contains("signal")) {
         status = wxString::Format("killed by signal %d", exit.value("signal", 0));
-        mark = wxString::Format("sig %d", exit.value("signal", 0));
+        t->mark = wxString::Format("sig %d", exit.value("signal", 0));
     } else {
         const int rc = exit.value("rc", -1);
         status = wxString::Format("exited with status %d", rc);
-        mark = wxString::Format("%d", rc);
+        t->mark = wxString::Format("%d", rc);
+        t->ok = rc == 0;
     }
     t->view->feed("\r\n\x1b[7m[" + std::string(status.utf8_string()) + "]\x1b[0m\r\n");
     t->view->setInputEnabled(false);
-    appendLog(t->host, t->title + ": " + status);
 
-    if (wxAuiNotebook* page = hostPage(t->host, false)) {
-        const int index = page->GetPageIndex(t->view);
-        if (index != wxNOT_FOUND) page->SetPageText(index, t->title + " [" + mark + "]");
+    const auto tab = tabs_.find(t->tab);
+    if (tab == tabs_.end()) return;
+    appendLog(t->host, tab->second.title + ": " + status);
+    const auto& ids = tab->second.terminals;
+    const long row = static_cast<long>(std::find(ids.begin(), ids.end(), id) - ids.begin());
+    if (row < static_cast<long>(ids.size())) {
+        tab->second.hosts->SetItem(row, 1, exit.contains("error") ? status : wxString(
+                                       exit.contains("signal") ? "signal " + t->mark.AfterFirst(' ')
+                                                               : "exit " + t->mark));
+        tab->second.hosts->SetItemImage(row, t->ok ? StatusOk : StatusFailed);
     }
+    updateTabTitle(t->tab);
 }
 
-wxAuiNotebook* MainFrame::hostPage(const std::string& host, bool create) {
-    if (const auto it = hostPages_.find(host); it != hostPages_.end()) return it->second;
-    if (!create) return nullptr;
-
-    auto* page = new wxAuiNotebook(hostBook_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                   wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
-    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, &MainFrame::onTerminalPageClose, this);
-    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSED, &MainFrame::onTerminalPageClosed, this);
-    page->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, [this](wxAuiNotebookEvent& e) {
-        focusCurrentTerminal();
-        e.Skip();
-    });
-    // Host tabs are kept in name order after "Log".
-    const auto it = hostPages_.emplace(host, page).first;
-    const auto index = static_cast<size_t>(1 + std::distance(hostPages_.begin(), it));
-    hostBook_->InsertPage(index, page, wxString::FromUTF8(host), false, iconFor(stateOf(host)));
-    fitHostList();
-    return page;
+void MainFrame::updateTabTitle(std::uint64_t tabId) {
+    const auto it = tabs_.find(tabId);
+    if (it == tabs_.end()) return;
+    const CommandTab& ct = it->second;
+    std::size_t running = 0, failed = 0;
+    for (const auto id : ct.terminals) {
+        const TerminalTab& t = terminals_.at(id);
+        if (t.running) ++running;
+        else if (!t.ok) ++failed;
+    }
+    wxString title = ct.title;
+    const std::size_t n = ct.terminals.size();
+    if (n > 1) title += wxString::Format(" (%zu hosts)", n);
+    if (running == 0 && n == 1) title += " [" + terminals_.at(ct.terminals[0]).mark + "]";
+    else if (running == 0) title += failed ? wxString::Format(" [%zu failed]", failed) : wxString(" [ok]");
+    const int index = notebook_->GetPageIndex(ct.page);
+    if (index != wxNOT_FOUND) notebook_->SetPageText(static_cast<size_t>(index), title);
 }
 
-void MainFrame::fitHostList() {
-    // The treebook sizes its list once; make it follow the longest host name.
-    CallAfter([this] {
-        hostBook_->GetTreeCtrl()->InvalidateBestSize();
-        hostBook_->SendSizeEvent();
-    });
+MainFrame::CommandTab* MainFrame::currentTab(std::uint64_t* id) {
+    const int sel = notebook_->GetSelection();
+    if (sel == wxNOT_FOUND) return nullptr;
+    wxWindow* page = notebook_->GetPage(static_cast<size_t>(sel));
+    for (auto& [tabId, tab] : tabs_)
+        if (tab.page == page) {
+            if (id) *id = tabId;
+            return &tab;
+        }
+    return nullptr;
 }
 
-void MainFrame::updateHostTab(const std::string& host) {
-    wxAuiNotebook* page = hostPage(host, false);
-    if (!page) return;
-    const int index = hostBook_->FindPage(page);
-    if (index != wxNOT_FOUND) hostBook_->SetPageImage(static_cast<size_t>(index), iconFor(stateOf(host)));
-}
-
-void MainFrame::removeHostPageIfEmpty(const std::string& host) {
-    wxAuiNotebook* page = hostPage(host, false);
-    if (!page || page->GetPageCount() > 0) return;
-    hostPages_.erase(host);
-    const int index = hostBook_->FindPage(page);
-    if (index != wxNOT_FOUND) hostBook_->DeletePage(static_cast<size_t>(index));
-    fitHostList();
-}
-
-void MainFrame::forgetTerminal(wxWindow* view) {
-    for (auto it = terminals_.begin(); it != terminals_.end(); ++it) {
-        if (it->second.view != view) continue;
+void MainFrame::closeCommandTab(std::uint64_t tabId) {
+    const auto it = tabs_.find(tabId);
+    if (it == tabs_.end()) return;
+    for (const auto id : it->second.terminals) {
+        const TerminalTab& t = terminals_.at(id);
         // Like closing a terminal window: the remote program gets SIGHUP.
-        if (it->second.running && it->second.session)
-            if (Connection* c = connectedConnection(it->second.host)) c->ptyClose(it->second.session);
-        terminals_.erase(it);
-        return;
+        if (t.running && t.session)
+            if (Connection* c = connectedConnection(t.host)) c->ptyClose(t.session);
+        terminals_.erase(id);
     }
+    tabs_.erase(it);
+}
+
+void MainFrame::selectHostInTab(int delta) {
+    CommandTab* tab = currentTab();
+    if (!tab || tab->terminals.size() < 2) return;
+    const long n = static_cast<long>(tab->terminals.size());
+    long row = tab->hosts->GetFirstSelected();
+    row = ((row < 0 ? 0 : row) + delta + n) % n;
+    tab->hosts->Select(row);
+    tab->hosts->Focus(row);
 }
 
 void MainFrame::focusCurrentTerminal() {
     // After the notebook has finished switching pages, or GTK moves focus again.
     CallAfter([this] {
-        const int sel = hostBook_->GetSelection();
-        if (sel == wxNOT_FOUND) return;
-        auto* page = dynamic_cast<wxAuiNotebook*>(hostBook_->GetPage(static_cast<size_t>(sel)));
-        if (!page) return;
-        if (wxWindow* view = page->GetCurrentPage()) view->SetFocus();
+        if (CommandTab* tab = currentTab())
+            if (wxWindow* view = tab->book->GetCurrentPage()) view->SetFocus();
     });
 }
 
-void MainFrame::onHostPageChanged(wxBookCtrlEvent& event) {
-    focusCurrentTerminal();
-    event.Skip();
-}
-
-void MainFrame::onTerminalPageClose(wxAuiNotebookEvent& event) {
-    auto* page = static_cast<wxAuiNotebook*>(event.GetEventObject());
-    forgetTerminal(page->GetPage(static_cast<size_t>(event.GetSelection())));
+void MainFrame::onNotebookPageClose(wxAuiNotebookEvent& event) {
+    wxWindow* page = notebook_->GetPage(static_cast<size_t>(event.GetSelection()));
+    for (const auto& [tabId, tab] : tabs_)
+        if (tab.page == page) {
+            closeCommandTab(tabId);
+            break;
+        }
     event.Skip();  // let the notebook delete the page
 }
 
-void MainFrame::onTerminalPageClosed(wxAuiNotebookEvent& event) {
-    // The host's last terminal is gone: drop its host tab too.
-    auto* page = static_cast<wxAuiNotebook*>(event.GetEventObject());
-    for (const auto& [host, p] : hostPages_)
-        if (p == page) {
-            CallAfter([this, host = host] { removeHostPageIfEmpty(host); });
-            break;
-        }
-    event.Skip();
-}
-
 void MainFrame::onCloseTab(wxCommandEvent&) {
-    const int sel = hostBook_->GetSelection();
-    if (sel == wxNOT_FOUND) return;
-    auto* page = dynamic_cast<wxAuiNotebook*>(hostBook_->GetPage(static_cast<size_t>(sel)));
-    if (!page) return;  // the log
-    const int index = page->GetSelection();
-    if (index == wxNOT_FOUND) return;
-    forgetTerminal(page->GetPage(static_cast<size_t>(index)));
-    page->DeletePage(static_cast<size_t>(index));
-    for (const auto& [host, p] : hostPages_)
-        if (p == page) {
-            const std::string h = host;
-            removeHostPageIfEmpty(h);
-            break;
-        }
+    std::uint64_t tabId;
+    if (!currentTab(&tabId)) return;
+    const int sel = notebook_->GetSelection();
+    closeCommandTab(tabId);
+    notebook_->DeletePage(static_cast<size_t>(sel));
     focusCurrentTerminal();
 }
 
 void MainFrame::onOpenShell(wxCommandEvent&) {
-    std::size_t opened = 0;
+    std::vector<std::string> targets;
     for (const auto& h : selectedHosts())
-        if (stateOf(h) == ConnectionState::Connected) openTerminal(h, {}), ++opened;
-    if (!opened)
+        if (stateOf(h) == ConnectionState::Connected) targets.push_back(h);
+    if (targets.empty()) {
         wxMessageBox("None of the selected hosts are connected.", "Open Shell",
                      wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    openCommandTab(targets, {});
 }
 
 void MainFrame::appendLog(const std::string& host, const wxString& text) {
@@ -697,6 +746,71 @@ void MainFrame::onAbout(wxCommandEvent&) {
     info.SetName("magshell");
     info.SetDescription("Browse hosts from an Ansible inventory and run commands on them.");
     wxAboutBox(info, this);
+}
+
+void MainFrame::onListKeys(wxCommandEvent&) {
+    const std::vector<std::string> hosts = selectedHosts();
+    std::size_t connected = 0;
+    for (const auto& h : hosts) connected += stateOf(h) == ConnectionState::Connected;
+    if (connected == 0) {
+        wxMessageBox("None of the selected hosts are connected.", "Authorized Keys",
+                     wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+
+    // Named after the selected tree item: a host or a group.
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+
+    const std::uint64_t id = nextKeyDialog_++;
+    auto* dlg = new KeysDialog(this, what, hosts);
+    keyDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { readKeys(id); };
+    dlg->Show();
+    readKeys(id);
+}
+
+void MainFrame::readKeys(std::uint64_t dialogId) {
+    const auto it = keyDialogs_.find(dialogId);
+    if (it == keyDialogs_.end() || !it->second) {
+        keyDialogs_.erase(dialogId);
+        return;
+    }
+    // Delivers on the GUI thread, if the dialog is still open.
+    auto deliver = [this, dialogId](const std::string& host, KeysDialog::HostResult result) {
+        const auto d = keyDialogs_.find(dialogId);
+        if (d == keyDialogs_.end()) return;
+        if (!d->second) {
+            keyDialogs_.erase(d);
+            return;
+        }
+        d->second->setResult(host, std::move(result));
+    };
+
+    for (const auto& host : it->second->hosts()) {
+        Connection* conn = connectedConnection(host);
+        const bool sent = conn && conn->request({{"op", "authorized_keys"}}, [this, deliver, host](const json& reply) {
+            // On the connection's thread: parse here, hand over on the GUI thread.
+            KeysDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+            } else {
+                const json res = reply.value("result", json::object());
+                r.user = res.value("user", "");
+                r.path = res.value("path", "");
+                r.exists = res.value("exists", false);
+                r.file = parseAuthorizedKeys(res.value("content", ""));
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) {
+            KeysDialog::HostResult r;
+            r.error = "not connected";
+            deliver(host, std::move(r));
+        }
+    }
 }
 
 void MainFrame::onConnect(wxCommandEvent&) {
@@ -770,6 +884,8 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
+        menu.AppendSeparator();
+        menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
     } else {
         menu.Append(ID_Connect, "&Connect All");
         menu.Append(ID_ConnectSuperuser, "Connect All as &Superuser...");
@@ -777,6 +893,8 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.AppendSeparator();
         menu.Append(ID_RunCommand, "&Run Command on Connected Hosts...");
         menu.Append(ID_OpenShell, "Open &Shells on Connected Hosts");
+        menu.AppendSeparator();
+        menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
     }
     PopupMenu(&menu);
 }

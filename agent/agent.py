@@ -309,8 +309,10 @@ _sessions_lock = threading.Lock()
 def _session(req):
     with _sessions_lock:
         s = _sessions.get(req.get("session"))
-    if s is None:
+    if s is None and req.get("id") is not None:
         raise KeyError("no such session %r" % (req.get("session"),))
+    # Without an id it is a notification (keystrokes, resizes) that may cross
+    # with the session ending: nothing to do and nobody to tell.
     return s
 
 
@@ -327,23 +329,55 @@ def op_pty_open(req):
 
 
 def op_pty_input(req):
-    _session(req).inbox.put(base64.b64decode(req["data"]))
+    s = _session(req)
+    if s is not None:
+        s.inbox.put(base64.b64decode(req["data"]))
 
 
 def op_pty_resize(req):
-    _session(req).resize(int(req["rows"]), int(req["cols"]))
+    s = _session(req)
+    if s is not None:
+        s.resize(int(req["rows"]), int(req["cols"]))
 
 
 def op_pty_signal(req):
-    _session(req).signal(getattr(signal, "SIG" + str(req["signal"]).upper().replace("SIG", "")))
+    s = _session(req)
+    if s is not None:
+        s.signal(getattr(signal, "SIG" + str(req["signal"]).upper().replace("SIG", "")))
 
 
 def op_pty_close(req):
-    _session(req).hangup()
+    s = _session(req)
+    if s is not None:
+        s.hangup()
+
+
+MAX_KEYS_FILE = 4 * 1024 * 1024
+
+
+def op_authorized_keys(req):
+    """The authorized_keys file of `user` (default: the user we run as), or
+    the file at `path` (for an AuthorizedKeysFile outside ~/.ssh)."""
+    import pwd
+    name = req.get("user")
+    pw = pwd.getpwnam(name) if name else pwd.getpwuid(os.getuid())
+    path = req.get("path") or os.path.join(pw.pw_dir, ".ssh", "authorized_keys")
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_KEYS_FILE + 1)
+    except (IOError, OSError) as e:
+        if e.errno != errno.ENOENT:
+            raise
+        return {"user": pw.pw_name, "path": path, "exists": False, "content": ""}
+    if len(data) > MAX_KEYS_FILE:
+        raise ValueError("%s is larger than %d bytes" % (path, MAX_KEYS_FILE))
+    return {"user": pw.pw_name, "path": path, "exists": True,
+            "content": data.decode("utf-8", "replace")}
 
 
 OPS = {
     "ping": op_ping,
+    "authorized_keys": op_authorized_keys,
     "info": op_info,
     "exec": op_exec,
     "pty_open": op_pty_open,
