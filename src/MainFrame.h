@@ -24,6 +24,7 @@
 #include "AccountsDialog.h"
 #include "SshAuditDialog.h"
 #include "StorageDialog.h"
+#include "ContainersDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -107,7 +108,9 @@ private:
         wxString title;
         std::vector<std::uint64_t> terminals;
     };
-    void openCommandTab(const std::vector<std::string>& hosts, const std::string& command);
+    // `title` names the tab (else the command does).
+    void openCommandTab(const std::vector<std::string>& hosts, const std::string& command,
+                        const wxString& title = {});
     void startTerminal(std::uint64_t tabId, const std::string& host, const std::string& command);
     void onTerminalExit(std::uint64_t id, const nlohmann::json& exit);
     void updateTabTitle(std::uint64_t tabId);
@@ -145,6 +148,8 @@ private:
     void onListKeys(wxCommandEvent&);
     void openAccountsDialog();
     void openStorageDialog();
+    void openContainersDialog();
+    void readContainers(std::uint64_t dialogId);
     void readStorage(std::uint64_t dialogId);
     void readAccounts(std::uint64_t dialogId);
     // Opens a keys dialog for the selection; `add` starts the add-key flow.
@@ -199,6 +204,7 @@ private:
     std::map<std::uint64_t, wxWeakRef<SshAuditDialog>> auditDialogs_;
     std::map<std::uint64_t, wxWeakRef<AccountsDialog>> accountDialogs_;
     std::map<std::uint64_t, wxWeakRef<StorageDialog>> storageDialogs_;
+    std::map<std::uint64_t, wxWeakRef<ContainersDialog>> containerDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;

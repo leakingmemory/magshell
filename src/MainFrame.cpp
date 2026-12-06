@@ -60,6 +60,7 @@ enum {
     ID_AddKey,
     ID_AuditAccounts,
     ID_Storage,
+    ID_Containers,
     ID_PrevHost,
     ID_AuditSsh,
     ID_AddGroup,
@@ -176,6 +177,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     hostMenu->Append(ID_Storage, "Show St&orage...\tCtrl+Shift+F",
                      "Show the filesystems, ZFS pools, LVM volume groups and disks of the selected connected "
                      "hosts, with their usage");
+    hostMenu->Append(ID_Containers, "Show Conta&iners...\tCtrl+Shift+I",
+                     "Show the docker and podman containers on the selected connected hosts, and open a shell "
+                     "inside one");
     hostMenu->AppendSeparator();
     hostMenu->Append(ID_NextHost, "&Next Host in Tab\tCtrl+Shift+PgDn");
     hostMenu->Append(ID_PrevHost, "&Previous Host in Tab\tCtrl+Shift+PgUp");
@@ -297,6 +301,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openKeysDialog(true); }, ID_AddKey);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAccountsDialog(); }, ID_AuditAccounts);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openStorageDialog(); }, ID_Storage);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openContainersDialog(); }, ID_Containers);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAuditDialog(); }, ID_AuditSsh);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
@@ -760,7 +765,8 @@ void MainFrame::runCommand(const std::vector<std::string>& hosts) {
     openCommandTab(targets, lastCommand_.utf8_string());
 }
 
-void MainFrame::openCommandTab(const std::vector<std::string>& hosts, const std::string& command) {
+void MainFrame::openCommandTab(const std::vector<std::string>& hosts, const std::string& command,
+                               const wxString& title) {
     const std::uint64_t tabId = nextTab_++;
     CommandTab& tab = tabs_[tabId];
 
@@ -777,7 +783,7 @@ void MainFrame::openCommandTab(const std::vector<std::string>& hosts, const std:
     tab.book = new wxSimplebook(page);
     page->SplitVertically(tab.hosts, tab.book, FromDIP(200));
 
-    tab.title = command.empty() ? wxString("shell") : wxString::FromUTF8(command);
+    tab.title = !title.empty() ? title : command.empty() ? wxString("shell") : wxString::FromUTF8(command);
     if (tab.title.length() > 32) tab.title = tab.title.Left(31) + wxString::FromUTF8("…");
     notebook_->AddPage(page, tab.title, true);
 
@@ -1362,6 +1368,80 @@ void MainFrame::openKeysDialog(bool add) {
     readKeys(id);
 }
 
+void MainFrame::openContainersDialog() {
+    const std::vector<std::string> hosts = selectedHosts();
+    std::size_t connected = 0;
+    for (const auto& h : hosts) connected += stateOf(h) == ConnectionState::Connected;
+    if (connected == 0) {
+        wxMessageBox("None of the selected hosts are connected.", "Containers", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+    const std::uint64_t id = nextKeyDialog_++;
+    auto* dlg = new ContainersDialog(this, what, hosts);
+    containerDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { readContainers(id); };
+    // In a terminal tab on the host, like Run Command.
+    auto open = [this](const std::string& host, const std::optional<std::string>& command, const wxString& title) {
+        if (!command) return;
+        if (stateOf(host) != ConnectionState::Connected) {
+            wxMessageBox(wxString::FromUTF8(host) + " is no longer connected.", "Containers",
+                         wxOK | wxICON_INFORMATION, this);
+            return;
+        }
+        appendLog(host, wxString::FromUTF8(*command));
+        openCommandTab({host}, *command, title);
+    };
+    dlg->onShell = [open](const std::string& host, const ContainerInfo& c) {
+        open(host, containerShellCommand(c), wxString::FromUTF8(c.name + " (shell)"));
+    };
+    dlg->onLogs = [open](const std::string& host, const ContainerInfo& c) {
+        open(host, containerLogsCommand(c), wxString::FromUTF8(c.name + " (logs)"));
+    };
+    dlg->Show();
+    readContainers(id);
+}
+
+void MainFrame::readContainers(std::uint64_t dialogId) {
+    const auto it = containerDialogs_.find(dialogId);
+    if (it == containerDialogs_.end()) return;
+    ContainersDialog* dlg = it->second;
+    if (!dlg) {
+        containerDialogs_.erase(it);
+        return;
+    }
+    auto deliver = [this, dialogId](const std::string& host, ContainersDialog::HostResult r) {
+        const auto d = containerDialogs_.find(dialogId);
+        if (d != containerDialogs_.end() && d->second) d->second->setResult(host, std::move(r));
+    };
+    for (const auto& host : dlg->hosts()) {
+        Connection* conn = connectedConnection(host);
+        if (!conn) {
+            deliver(host, {"not connected", {}});
+            continue;
+        }
+        const bool sent = conn->request({{"op", "containers"}}, [this, host, deliver](const json& reply) {
+            ContainersDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+                if (r.error.find("unknown op") != std::string::npos)
+                    r.error = "the host's agent is older than this magshell: reconnect it";
+            } else {
+                try {
+                    r.containers = parseContainers(reply.value("result", json::object()));
+                } catch (const std::exception& e) {
+                    r.error = std::string("unexpected reply: ") + e.what();
+                }
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) deliver(host, {"the connection is closing", {}});
+    }
+}
+
 void MainFrame::openStorageDialog() {
     const std::vector<std::string> hosts = selectedHosts();
     std::size_t connected = 0;
@@ -1740,6 +1820,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_RunCommand, "&Run Command...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_Storage, "Show St&orage...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_Containers, "Show Conta&iners...")->Enable(st == ConnectionState::Connected);
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
@@ -1756,6 +1837,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_RunCommand, "&Run Command on Connected Hosts...");
         menu.Append(ID_OpenShell, "Open &Shells on Connected Hosts");
         menu.Append(ID_Storage, "Show St&orage of Connected Hosts...");
+        menu.Append(ID_Containers, "Show Conta&iners on Connected Hosts...");
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");

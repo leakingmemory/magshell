@@ -36,7 +36,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/ChildProcess.cpp src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp src/AccountAudit.cpp src/Storage.cpp)
+add_library(magshell_core STATIC src/ChildProcess.cpp src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp src/AccountAudit.cpp src/Storage.cpp src/Containers.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -75,7 +75,7 @@ if(WIN32)
     configure_file(src/magshell.rc.in ${CMAKE_CURRENT_BINARY_DIR}/generated/magshell.rc @ONLY)
     set(MAGSHELL_WIN32_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/generated/magshell.rc)
 endif()
-add_executable(magshell WIN32 ${MAGSHELL_WIN32_SOURCES} src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp src/AccountsDialog.cpp src/StorageDialog.cpp)
+add_executable(magshell WIN32 ${MAGSHELL_WIN32_SOURCES} src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp src/AccountsDialog.cpp src/StorageDialog.cpp src/ContainersDialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} magshell_vterm)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(magshell magshell-keys)
@@ -135,6 +135,14 @@ if(BUILD_TESTING AND NOT WIN32)
     add_executable(storage_test tests/storage_test.cpp)
     target_link_libraries(storage_test PRIVATE magshell_core)
     add_test(NAME storage_test COMMAND storage_test)
+
+    # Containers: the agent's listing, and the shell and log commands.
+    add_test(NAME agent_containers_test
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_containers_test.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py)
+    add_executable(containers_test tests/containers_test.cpp)
+    target_link_libraries(containers_test PRIVATE magshell_core)
+    add_test(NAME containers_test COMMAND containers_test)
 
     add_executable(account_audit_test tests/account_audit_test.cpp)
     target_link_libraries(account_audit_test PRIVATE magshell_core)

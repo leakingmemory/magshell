@@ -1113,6 +1113,106 @@ def op_storage(req):
             result["pvs"], _ = _lvm_report("pvs", "pv_name,vg_name,pv_size,pv_free,dev_size")
     return result
 
+
+# ---------------------------------------------------------------- containers
+
+def _is_podman_shim(path):
+    """podman-docker installs a `docker` that is podman: list it once."""
+    try:
+        if "podman" in os.path.basename(os.path.realpath(path)):
+            return True
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        return head.startswith(b"#!") and b"podman" in head
+    except (IOError, OSError):
+        return False
+
+
+def _docker_labels(text):
+    labels = {}
+    for part in (text or "").split(","):
+        k, sep, v = part.partition("=")
+        if sep:
+            labels[k] = v
+    return labels
+
+
+def _podman_ports(ports):
+    out = []
+    for p in ports or []:
+        if not isinstance(p, dict):
+            continue
+        host, cport, hport = p.get("host_ip") or "", p.get("container_port"), p.get("host_port")
+        rng = int(p.get("range") or 1)
+        proto = p.get("protocol") or "tcp"
+        if cport is None:
+            continue
+        cpart = str(cport) if rng <= 1 else "%s-%s" % (cport, int(cport) + rng - 1)
+        if hport:
+            hpart = str(hport) if rng <= 1 else "%s-%s" % (hport, int(hport) + rng - 1)
+            out.append("%s%s->%s/%s" % (host + ":" if host else "", hpart, cpart, proto))
+        else:
+            out.append("%s/%s" % (cpart, proto))
+    return ", ".join(out)
+
+
+def _container(runtime, c):
+    """One container, the same shape from docker's and podman's listings."""
+    if runtime == "podman":
+        names = c.get("Names") or []
+        command = c.get("Command") or []
+        labels = c.get("Labels") or {}
+        created = c.get("CreatedAt") or ""
+        if not created and c.get("Created"):
+            import time
+            created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(c["Created"])))
+        return {"id": (c.get("Id") or c.get("ID") or "")[:12],
+                "name": names[0] if isinstance(names, list) and names else str(names),
+                "image": c.get("Image") or "",
+                "command": " ".join(command) if isinstance(command, list) else str(command),
+                "created": created, "state": (c.get("State") or "").lower(), "status": c.get("Status") or "",
+                "ports": _podman_ports(c.get("Ports")),
+                "project": labels.get("com.docker.compose.project") or labels.get("io.podman.compose.project") or "",
+                "pod": c.get("PodName") or ""}
+    labels = _docker_labels(c.get("Labels"))
+    return {"id": (c.get("ID") or "")[:12], "name": c.get("Names") or "", "image": c.get("Image") or "",
+            "command": (c.get("Command") or "").strip('"'), "created": c.get("CreatedAt") or "",
+            "state": (c.get("State") or "").lower(), "status": c.get("Status") or "",
+            "ports": c.get("Ports") or "", "project": labels.get("com.docker.compose.project", ""), "pod": ""}
+
+
+def op_containers(req):
+    """The containers of docker and podman, running or not, for the account
+    the agent runs as (podman is per user; docker needs its group or root)."""
+    import pwd
+    runtimes = []
+    for name in ("docker", "podman"):
+        tool = _find_tool(name)
+        if not tool or (name == "docker" and _is_podman_shim(tool)):
+            continue
+        rt = {"name": name, "containers": []}
+        if name == "docker":
+            out, err = _tool_output([name, "ps", "-a", "--no-trunc", "--format", "{{json .}}"], timeout=30)
+        else:
+            out, err = _tool_output([name, "ps", "-a", "--format", "json"], timeout=30)
+        if err:
+            rt["error"] = err
+        else:
+            try:
+                if name == "docker":
+                    items = [json.loads(l) for l in out.splitlines() if l.strip()]
+                else:
+                    items = json.loads(out) if out.strip() else []
+                rt["containers"] = [_container(name, c) for c in items if isinstance(c, dict)]
+            except ValueError:
+                rt["error"] = "unexpected output from %s ps" % name
+        runtimes.append(rt)
+    try:
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        user = str(os.geteuid())
+    return {"runtimes": runtimes, "user": user}
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
@@ -1121,6 +1221,7 @@ OPS = {
     "authorized_keys_all": op_authorized_keys_all,
     "accounts_audit": op_accounts_audit,
     "storage": op_storage,
+    "containers": op_containers,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,
