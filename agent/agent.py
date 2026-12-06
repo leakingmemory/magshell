@@ -1429,6 +1429,282 @@ def op_network(req):
             result["wireguard"] = wg
     return result
 
+
+# ---------------------------------------------------------------- glusterfs
+
+def _own_addresses():
+    """This host's addresses (not loopback, not link-local)."""
+    if platform.system() == "Linux":
+        ifaces, _ = _linux_interfaces()
+    else:
+        out, err = _tool_output(["ifconfig", "-a"])
+        ifaces = _freebsd_interfaces(out) if not err else []
+    addrs = []
+    for i in ifaces or []:
+        if i.get("kind") == "loopback":
+            continue
+        for a in i.get("addresses", []):
+            ad = a.get("address", "")
+            if ad and not ad.lower().startswith("fe80") and not ad.startswith("127.") and ad != "::1":
+                addrs.append(ad)
+    return addrs
+
+
+def _resolve(name):
+    """Addresses `name` resolves to here (as this host's programs see it)."""
+    import socket
+    try:
+        return sorted({ai[4][0] for ai in socket.getaddrinfo(name, None)})
+    except (socket.gaierror, UnicodeError, OSError):
+        return []
+
+
+def _gluster_source(source):
+    """"h1,h2:/vol" -> (["h1", "h2"], "vol")."""
+    servers, _, vol = source.rpartition(":")
+    return [s for s in servers.split(",") if s], vol.lstrip("/")
+
+
+def _fstab_backup_servers(target):
+    try:
+        with open("/etc/fstab", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 4 and not p[0].startswith("#") and _unescape_mount(p[1]) == target:
+                    for opt in p[3].split(","):
+                        k, _, v = opt.partition("=")
+                        if k in ("backup-volfile-servers", "backupvolfile-server"):
+                            return [s for s in v.split(":") if s]
+    except (IOError, OSError):
+        pass
+    return []
+
+
+def _gluster_processes():
+    """Running glusterd and brick processes (glusterfsd), from their command
+    lines, which anyone may read."""
+    procs = []
+    entries = []
+    if os.path.isdir("/proc/self"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+            except (IOError, OSError):
+                continue
+            entries.append((int(pid), args))
+    else:
+        out, _ = _tool_output(["ps", "-axww", "-o", "pid=,args="])
+        for line in (out or "").splitlines():
+            p = line.split()
+            if len(p) >= 2 and p[0].isdigit():
+                entries.append((int(p[0]), p[1:]))
+    for pid, args in entries:
+        if not args:
+            continue
+        exe = os.path.basename(args[0])
+        if exe == "glusterd":
+            procs.append({"pid": pid, "kind": "glusterd"})
+        elif exe == "glusterfsd" and "--brick-name" in args:
+            def opt(name):
+                return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else ""
+            volfile = opt("--volfile-id")
+            procs.append({"pid": pid, "kind": "brick", "host": opt("-s"), "path": opt("--brick-name"),
+                          "volume": volfile.split(".")[0] if volfile else "", "port": opt("--brick-port")})
+    return procs
+
+
+def _gluster_layout(base="/var/lib/glusterd/vols"):
+    """Each volume's bricks from glusterd's directory names (readable without
+    root): bricks/<host>:<path with / as ->."""
+    vols = []
+    try:
+        names = sorted(os.listdir(base))
+    except (IOError, OSError):
+        return vols
+    for v in names:
+        try:
+            bricks = sorted(os.listdir(os.path.join(base, v, "bricks")))
+        except (IOError, OSError):
+            continue
+        entries = []
+        for b in bricks:
+            host, sep, enc = b.partition(":")
+            if sep:
+                # glusterd writes / as -: a - of the path's own can't be told apart.
+                entries.append({"host": host, "path": enc.replace("-", "/")})
+        vols.append({"name": v, "bricks": entries})
+    return vols
+
+
+def _gluster_volume_info(text):
+    vols, cur, section = [], None, None
+    for line in text.splitlines():
+        s = line.strip()
+        key, sep, value = s.partition(":")
+        value = value.strip()
+        if key == "Volume Name":
+            cur = {"name": value, "bricks": [], "options": {}}
+            vols.append(cur)
+            section = None
+            continue
+        if cur is None or not s:
+            continue
+        if s == "Bricks:":
+            section = "bricks"
+        elif s == "Options Reconfigured:":
+            section = "options"
+        elif section == "bricks" and key.startswith("Brick") and key[5:].isdigit():
+            arbiter = value.endswith("(arbiter)")
+            if arbiter:
+                value = value[:-len("(arbiter)")].strip()
+            host, _, path = value.partition(":")
+            cur["bricks"].append({"host": host, "path": path, "arbiter": arbiter})
+        elif section == "options" and sep:
+            cur["options"][key] = value
+        elif key in ("Type", "Volume ID", "Status", "Number of Bricks", "Transport-type", "Snapshot Count"):
+            cur[{"Type": "type", "Volume ID": "id", "Status": "status", "Number of Bricks": "layout",
+                 "Transport-type": "transport", "Snapshot Count": "snapshots"}[key]] = value
+    return vols
+
+
+def _gluster_peer_status(text):
+    peers, cur, others = [], None, False
+    for line in text.splitlines():
+        s = line.strip()
+        key, sep, value = s.partition(":")
+        if key == "Hostname":
+            cur = {"hostname": value.strip(), "other_names": []}
+            peers.append(cur)
+            others = False
+        elif cur is None:
+            continue
+        elif key == "Uuid":
+            cur["uuid"] = value.strip()
+        elif key == "State":
+            cur["state"] = value.strip()
+        elif s == "Other names:":
+            others = True
+        elif others and s:
+            cur["other_names"].append(s)
+    return peers
+
+
+def _gluster_volume_status(text):
+    """Brick and daemon lines of `gluster volume status`; long brick names
+    wrap onto the next line."""
+    vols, cur, pending = [], None, None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Status of volume:"):
+            cur = {"name": s.split(":", 1)[1].strip(), "processes": []}
+            vols.append(cur)
+            continue
+        if cur is None or not s or s.startswith("-") or s.startswith("Gluster process") or \
+                s.startswith("Task Status") or s.startswith("There are no"):
+            pending = None
+            continue
+        if pending is not None:
+            s = pending + s  # wrapped in the middle of the brick's name
+            pending = None
+        p = s.split()
+        if len(p) < 5 or p[-2] not in ("Y", "N"):
+            pending = s  # wrapped
+            continue
+        name = " ".join(p[:-4])
+        proc = {"name": name, "port": p[-4], "online": p[-2] == "Y", "pid": p[-1]}
+        if name.startswith("Brick "):
+            host, _, path = name[len("Brick "):].partition(":")
+            proc.update({"kind": "brick", "host": host, "path": path})
+        else:
+            proc["kind"] = "daemon"
+        cur["processes"].append(proc)
+    return vols
+
+
+def _gluster_heal(text):
+    """`gluster volume heal VOL info summary`: per brick, entries pending heal and in split-brain."""
+    bricks, cur = [], None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Brick "):
+            host, _, path = s[len("Brick "):].partition(":")
+            cur = {"host": host, "path": path}
+            bricks.append(cur)
+        elif cur is not None and ":" in s:
+            k, _, v = s.partition(":")
+            v = v.strip()
+            key = {"Status": "status", "Number of entries in heal pending": "pending",
+                   "Number of entries in split-brain": "split_brain",
+                   "Number of entries possibly healing": "healing"}.get(k.strip())
+            if key:
+                cur[key] = int(v) if v.isdigit() else v
+    return bricks
+
+
+def op_glusterfs(req):
+    """GlusterFS as this host takes part: the volumes it mounts (and what the
+    servers' names resolve to here), and, if it is a server, its bricks,
+    the volume layout, and with root the gluster CLI's view of volumes,
+    peers, brick status and heal."""
+    import socket
+    result = {"hostname": socket.gethostname(), "fqdn": socket.getfqdn(), "addresses": _own_addresses(),
+              "errors": {}}
+    mounts = [m for m in _mounts() if m["fstype"] in ("fuse.glusterfs", "glusterfs")]
+    usage = _statvfs_all([m["target"] for m in mounts])
+    result["mounts"] = []
+    for m in mounts:
+        servers, vol = _gluster_source(m["source"])
+        backup = _fstab_backup_servers(m["target"])
+        entry = {"source": m["source"], "target": m["target"], "servers": servers, "volume": vol,
+                 "backup_servers": backup, "resolved": {s: _resolve(s) for s in servers + backup}}
+        u = usage.get(m["target"])
+        if isinstance(u, dict):
+            entry.update(u)
+        else:
+            entry["error"] = "not responding" if u is None else u
+        result["mounts"].append(entry)
+
+    procs = _gluster_processes()
+    layout = _gluster_layout()
+    if any(p["kind"] == "glusterd" for p in procs) or layout:
+        server = {"glusterd": any(p["kind"] == "glusterd" for p in procs),
+                  "bricks": [p for p in procs if p["kind"] == "brick"], "layout": layout}
+        usage = _statvfs_all([b["path"] for b in server["bricks"]])
+        for b in server["bricks"]:
+            u = usage.get(b["path"])
+            if isinstance(u, dict):
+                b.update(u)
+        names = {b["host"] for v in layout for b in v["bricks"]}
+        if os.geteuid() == 0 and _find_tool("gluster"):
+            out, err = _tool_output(["gluster", "--mode=script", "volume", "info"], timeout=30)
+            if err:
+                result["errors"]["gluster"] = err
+            else:
+                server["volumes"] = _gluster_volume_info(out)
+                out, err = _tool_output(["gluster", "--mode=script", "peer", "status"], timeout=30)
+                server["peers"] = _gluster_peer_status(out or "") if not err else []
+                out, err = _tool_output(["gluster", "--mode=script", "volume", "status", "all"], timeout=30)
+                server["status"] = _gluster_volume_status(out or "") if not err else []
+                server["heal"] = {}
+                for v in server["volumes"]:
+                    names.update(b["host"] for b in v["bricks"])
+                    if v.get("status") == "Started":
+                        out, err = _tool_output(["gluster", "--mode=script", "volume", "heal", v["name"],
+                                                 "info", "summary"], timeout=30)
+                        if not err:
+                            server["heal"][v["name"]] = _gluster_heal(out)
+                for p in server["peers"]:
+                    names.add(p["hostname"])
+                    names.update(p["other_names"])
+        elif _find_tool("gluster"):
+            result["errors"]["gluster"] = "the gluster command needs a superuser connection"
+        server["resolved"] = {n: _resolve(n) for n in sorted(names)}
+        result["server"] = server
+    return result
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
@@ -1439,6 +1715,7 @@ OPS = {
     "storage": op_storage,
     "containers": op_containers,
     "network": op_network,
+    "glusterfs": op_glusterfs,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,

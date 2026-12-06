@@ -62,6 +62,7 @@ enum {
     ID_Storage,
     ID_Containers,
     ID_Network,
+    ID_Gluster,
     ID_PrevHost,
     ID_AuditSsh,
     ID_AddGroup,
@@ -183,6 +184,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
                      "inside one");
     hostMenu->Append(ID_Network, "Show Net&work...\tCtrl+Shift+N",
                      "Show the interfaces, bridges, tunnels and addresses of the selected connected hosts");
+    hostMenu->Append(ID_Gluster, "Show Gluster&FS...",
+                     "Show the GlusterFS volumes, bricks and clients among the selected connected hosts");
     hostMenu->AppendSeparator();
     hostMenu->Append(ID_NextHost, "&Next Host in Tab\tCtrl+Shift+PgDn");
     hostMenu->Append(ID_PrevHost, "&Previous Host in Tab\tCtrl+Shift+PgUp");
@@ -306,6 +309,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openStorageDialog(); }, ID_Storage);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openContainersDialog(); }, ID_Containers);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openNetworkDialog(); }, ID_Network);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openGlusterDialog(); }, ID_Gluster);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAuditDialog(); }, ID_AuditSsh);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
@@ -1372,6 +1376,60 @@ void MainFrame::openKeysDialog(bool add) {
     readKeys(id);
 }
 
+void MainFrame::openGlusterDialog() {
+    std::vector<std::string> hosts;
+    for (const auto& h : selectedHosts())
+        if (stateOf(h) == ConnectionState::Connected) hosts.push_back(h);
+    if (hosts.empty()) {
+        wxMessageBox("None of the selected hosts are connected.", "GlusterFS", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+    const std::uint64_t id = nextKeyDialog_++;
+    // Only the connected hosts: the view is joined across them.
+    auto* dlg = new GlusterDialog(this, what, hosts);
+    glusterDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { readGluster(id); };
+    dlg->Show();
+    readGluster(id);
+}
+
+void MainFrame::readGluster(std::uint64_t dialogId) {
+    const auto it = glusterDialogs_.find(dialogId);
+    if (it == glusterDialogs_.end()) return;
+    GlusterDialog* dlg = it->second;
+    if (!dlg) {
+        glusterDialogs_.erase(it);
+        return;
+    }
+    auto deliver = [this, dialogId](const std::string& host, GlusterDialog::HostResult r) {
+        const auto d = glusterDialogs_.find(dialogId);
+        if (d != glusterDialogs_.end() && d->second) d->second->setResult(host, std::move(r));
+    };
+    for (const auto& host : dlg->hosts()) {
+        Connection* conn = connectedConnection(host);
+        if (!conn) {
+            deliver(host, {"not connected", {}});
+            continue;
+        }
+        const bool sent = conn->request({{"op", "glusterfs"}}, [this, host, deliver](const json& reply) {
+            GlusterDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+                if (r.error.find("unknown op") != std::string::npos)
+                    r.error = "the host's agent is older than this magshell: reconnect it";
+            } else {
+                r.result = reply.value("result", json::object());
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) deliver(host, {"the connection is closing", {}});
+    }
+}
+
 void MainFrame::openNetworkDialog() {
     const std::vector<std::string> hosts = selectedHosts();
     std::size_t connected = 0;
@@ -1885,6 +1943,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_Storage, "Show St&orage...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_Containers, "Show Conta&iners...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_Network, "Show Net&work...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_Gluster, "Show Gluster&FS...")->Enable(st == ConnectionState::Connected);
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
@@ -1903,6 +1962,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_Storage, "Show St&orage of Connected Hosts...");
         menu.Append(ID_Containers, "Show Conta&iners on Connected Hosts...");
         menu.Append(ID_Network, "Show Net&work of Connected Hosts...");
+        menu.Append(ID_Gluster, "Show Gluster&FS among Connected Hosts...");
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");
