@@ -29,6 +29,7 @@ struct GlusterNode {
     // What Investigate looks at: the volume, and a path in it ("" for a volume,
     // or an entry known only by its gfid).
     std::string volume, entry;
+    std::string target;  // a client mount's mount point
     bool bricksInOrder = false;  // a volume's bricks are in the volume's order (from the gluster CLI)
 };
 

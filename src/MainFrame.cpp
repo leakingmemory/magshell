@@ -1394,10 +1394,18 @@ void MainFrame::openGlusterDialog() {
     glusterDialogs_[id] = dlg;
     dlg->onRefresh = [this, id] { readGluster(id); };
     dlg->onInvestigate = [this, dlg](const std::string& volume, const std::string& path,
-                                     const std::vector<std::string>& hosts, const std::vector<std::string>& order) {
+                                     const std::vector<std::string>& hosts, const std::vector<std::string>& order,
+                                     const std::vector<ClientMount>& mounts) {
         const std::uint64_t bid = nextKeyDialog_++;
-        auto* b = new BrickInspectDialog(dlg, volume, path, hosts, order);
+        auto* b = new BrickInspectDialog(dlg, volume, path, hosts, order, mounts);
         brickDialogs_[bid] = b;
+        b->onCopy = [this, b](const BrickCopyPlan& plan) {
+            appendLog(plan.destHost, wxString::FromUTF8("copying " + plan.sourceName + plan.entry + " into " +
+                                                        plan.mount + "/" + plan.name));
+            auto* c = new BrickCopyDialog(b, plan, [this](const std::string& host) { return connectedConnection(host); });
+            c->Show();
+            c->start();
+        };
         b->onRefresh = [this, bid, volume, path] { readBricks(bid, volume, path); };
         b->Show();
         readBricks(bid, volume, path);

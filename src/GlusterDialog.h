@@ -12,6 +12,7 @@
 #include <wx/dialog.h>
 #include <wx/treelist.h>
 
+#include "BrickCopyDialog.h"
 #include "Gluster.h"
 
 class wxButton;
@@ -37,7 +38,7 @@ public:
     std::function<void()> onRefresh;
     // Compare the bricks' copies of `path` in `volume`; `hosts` hold its bricks.
     std::function<void(const std::string& volume, const std::string& path, const std::vector<std::string>& hosts,
-                       const std::vector<std::string>& brickOrder)>
+                       const std::vector<std::string>& brickOrder, const std::vector<ClientMount>& mounts)>
         onInvestigate;
 
     std::string report() const;

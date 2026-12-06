@@ -1875,6 +1875,226 @@ def op_gluster_inspect(req):
         out.append(entry)
     return {"volume": volume, "path": "/" + norm if norm else "/", "bricks": out, "root": os.geteuid() == 0}
 
+
+# ---------------------------------------------------------------- copying a brick's copy into a mount
+
+# Streams for copying an entry out of a brick and into a mount: magshell
+# relays the bytes between two agents (`stream_read` here, `stream_write`
+# there), in order, one request at a time per stream.
+_copy_streams = {}
+_copy_lock = threading.Lock()
+
+
+def _local_brick(volume):
+    """This host's bricks of `volume` (paths), running or not."""
+    bricks = {p["path"] for p in _gluster_processes() if p["kind"] == "brick" and p["volume"] == volume}
+    own = set(_own_addresses())
+    for v in _gluster_layout():
+        if v["name"] == volume:
+            for b in v["bricks"]:
+                if own.intersection(_resolve(b["host"])):
+                    bricks.add(b["path"])
+    return bricks
+
+
+def _relative(path):
+    rel = os.path.normpath(str(path or "").strip("/")) if str(path or "").strip("/") else ""
+    if not rel or rel == "." or rel.startswith("..") or os.path.isabs(rel) or rel.split(os.sep)[0] == ".glusterfs":
+        raise ValueError("a path inside the volume, please (not its root)")
+    return rel
+
+
+def _new_stream(kind, **fields):
+    import uuid
+    sid = uuid.uuid4().hex
+    s = dict(kind=kind, done=0, **fields)
+    with _copy_lock:
+        _copy_streams[sid] = s
+    return sid, s
+
+
+def _get_stream(req):
+    with _copy_lock:
+        s = _copy_streams.get(req.get("stream"))
+    if s is None:
+        raise KeyError("no such copy stream")
+    return s
+
+
+def _finish_process(proc, what):
+    """Waits for tar; its complaints, if it failed."""
+    err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+    rc = proc.wait()
+    with _children_lock:
+        _children.discard(proc)
+    lines = [l for l in err.splitlines() if l.strip()]
+    # GNU tar: 1 is "some files differ / changed as we read them".
+    if rc not in (0, 1) or (rc == 1 and not lines):
+        return "%s failed (exit status %d)%s" % (what, rc, ": " + "; ".join(lines[-3:]) if lines else "")
+    return None, lines
+
+
+def op_brick_read_open(req):
+    """Starts reading an entry straight from this host's brick of a volume:
+    a directory as a tar stream of its contents, a file as its bytes."""
+    volume = str(req.get("volume") or "")
+    rel = _relative(req.get("path"))
+    bricks = _local_brick(volume)
+    brick = str(req.get("brick") or "")
+    if brick not in bricks:
+        raise ValueError("%s isn't a brick of %s on this host" % (brick or "(none)", volume))
+    path = os.path.join(brick, rel)
+    st = os.lstat(path)
+    if stat_mod.S_ISDIR(st.st_mode):
+        tar = _find_tool("tar")
+        if not tar:
+            raise ValueError("tar isn't installed")
+        # Without --xattrs: gluster's trusted.* attributes must stay on the brick.
+        proc = subprocess.Popen([tar, "-c", "-f", "-", "--numeric-owner", "-C", path, "."],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        with _children_lock:
+            _children.add(proc)
+        sid, _ = _new_stream("read", proc=proc, fd=proc.stdout.fileno())
+        return {"stream": sid, "type": "directory"}
+    if stat_mod.S_ISREG(st.st_mode):
+        fd = os.open(path, os.O_RDONLY)
+        sid, _ = _new_stream("read", proc=None, fd=fd)
+        return {"stream": sid, "type": "file", "size": st.st_size, "mode": "%o" % stat_mod.S_IMODE(st.st_mode)}
+    raise ValueError("only directories and regular files can be copied")
+
+
+def op_stream_read(req):
+    """Up to `size` bytes of a read stream; eof (and how it ended) at the end."""
+    s = _get_stream(req)
+    size = max(1, min(int(req.get("size") or 524288), 4 << 20))
+    chunks, got = [], 0
+    while got < size:
+        data = os.read(s["fd"], size - got)
+        if not data:
+            break
+        chunks.append(data)
+        got += len(data)
+        if s["proc"] is not None and got:
+            break  # a pipe: send what there is
+    data = b"".join(chunks)
+    s["done"] += len(data)
+    out = {"data": base64.b64encode(data).decode("ascii"), "done": s["done"], "eof": not data}
+    if not data:
+        out.update(_close_stream(req.get("stream"), "reading the brick"))
+    return out
+
+
+def _close_stream(sid, what):
+    with _copy_lock:
+        s = _copy_streams.pop(sid, None)
+    if s is None:
+        return {}
+    result = {}
+    if s["proc"] is not None:
+        if s["kind"] == "write":
+            try:
+                s["proc"].stdin.close()
+            except OSError:
+                pass
+        else:
+            try:
+                s["proc"].stdout.close()
+            except OSError:
+                pass
+        r = _finish_process(s["proc"], what)
+        if isinstance(r, str):
+            result["error"] = r
+        elif r[1]:
+            result["warnings"] = r[1][-5:]
+    else:
+        try:
+            if s["kind"] == "write":
+                os.fsync(s["fd"])
+            os.close(s["fd"])
+        except OSError as e:
+            result["error"] = "%s: %s" % (what, e.strerror or e)
+    return result
+
+
+def op_mount_write_open(req):
+    """Starts writing a new entry inside a mounted GlusterFS filesystem: a
+    directory from a tar stream, or a file. Never over an existing name."""
+    target = str(req.get("mount") or "")
+    if target not in {m["target"] for m in _mounts() if m["fstype"] in ("fuse.glusterfs", "glusterfs")}:
+        raise ValueError("%s isn't a GlusterFS mount on this host" % (target or "(none)"))
+    rel = _relative(req.get("name"))
+    dest = os.path.join(target, rel)
+    if os.path.lexists(dest):
+        raise ValueError("%s already exists" % dest)
+    if not os.path.isdir(os.path.dirname(dest)):
+        raise ValueError("%s doesn't exist" % os.path.dirname(dest))
+    if req.get("type") == "directory":
+        tar = _find_tool("tar")
+        if not tar:
+            raise ValueError("tar isn't installed")
+        os.mkdir(dest, 0o755)
+        cmd = [tar, "-x", "-f", "-", "--numeric-owner", "-p", "-C", dest]
+        if os.geteuid() != 0:
+            cmd.insert(5, "--no-same-owner")
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        with _children_lock:
+            _children.add(proc)
+        sid, _ = _new_stream("write", proc=proc, fd=proc.stdin.fileno(), dest=dest)
+    else:
+        mode = int(str(req.get("mode") or "644"), 8) & 0o7777
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        sid, _ = _new_stream("write", proc=None, fd=fd, dest=dest)
+    return {"stream": sid, "path": dest}
+
+
+def op_stream_write(req):
+    s = _get_stream(req)
+    data = base64.b64decode(req.get("data") or "")
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(s["fd"], view)
+        except OSError as e:
+            if s["proc"] is not None:
+                r = _close_stream(req.get("stream"), "unpacking into the mount")
+                raise ValueError(r.get("error") or ("writing: %s" % (e.strerror or e)))
+            raise
+        view = view[n:]
+    s["done"] += len(data)
+    return {"done": s["done"]}
+
+
+def op_stream_close(req):
+    """Ends a stream: for a write, waits for tar to finish unpacking."""
+    r = _close_stream(req.get("stream"), "unpacking into the mount" if req.get("write") else "reading the brick")
+    if r.get("error"):
+        raise ValueError(r["error"])
+    return r
+
+
+def op_stream_abort(req):
+    """Stops a stream (Cancel): kills its tar. What was written stays, to be looked at or removed."""
+    with _copy_lock:
+        s = _copy_streams.pop(req.get("stream"), None)
+    if s is None:
+        return {"aborted": False}
+    if s["proc"] is not None:
+        _kill_group(s["proc"])
+        try:
+            s["proc"].wait()
+        except Exception:
+            pass
+        with _children_lock:
+            _children.discard(s["proc"])
+    else:
+        try:
+            os.close(s["fd"])
+        except OSError:
+            pass
+    return {"aborted": True, "path": s.get("dest", "")}
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
@@ -1887,6 +2107,12 @@ OPS = {
     "network": op_network,
     "glusterfs": op_glusterfs,
     "gluster_inspect": op_gluster_inspect,
+    "brick_read_open": op_brick_read_open,
+    "stream_read": op_stream_read,
+    "mount_write_open": op_mount_write_open,
+    "stream_write": op_stream_write,
+    "stream_close": op_stream_close,
+    "stream_abort": op_stream_abort,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,

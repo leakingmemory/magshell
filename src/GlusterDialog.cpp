@@ -179,19 +179,24 @@ void GlusterDialog::investigate() {
     }
     // The hosts with its bricks, and the bricks in the volume's order when known.
     std::vector<std::string> hosts, order;
-    for (const auto& c : volume.children)
+    std::vector<ClientMount> mounts;
+    for (const auto& c : volume.children) {
+        if (c.name == "clients")
+            for (const auto& m : c.children)
+                if (!m.target.empty() && m.state == "mounted") mounts.push_back({m.name, m.target});
         if (c.name == "bricks")
             for (const auto& b : c.children) {
                 if (volume.bricksInOrder) order.push_back(b.name);
                 if (!b.host.empty() && std::find(hosts.begin(), hosts.end(), b.host) == hosts.end())
                     hosts.push_back(b.host);
             }
+    }
     if (hosts.empty()) {
         wxMessageBox(u("None of " + volume.volume + "'s bricks is on a host in this selection."), "Investigate",
                      wxOK | wxICON_INFORMATION, this);
         return;
     }
-    onInvestigate(volume.volume, path, hosts, order);
+    onInvestigate(volume.volume, path, hosts, order, mounts);
 }
 
 void GlusterDialog::addNode(wxTreeListItem parent, const GlusterNode& n, const GlusterNode* section) {

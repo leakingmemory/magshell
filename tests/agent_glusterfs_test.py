@@ -257,5 +257,83 @@ sb = agent["_gluster_split_brain"](SB)
 check(sb[0]["entries"] == ["/jenkins", "<gfid:aaaaaaaa-1111-2222-3333-444444444444>"] and sb[1]["entries"] == [],
       "split-brain entries")
 
+# Copying a brick's copy into a mount, through the stream ops as magshell relays them.
+base = tempfile.mkdtemp(prefix="magshell-gluster-", dir=sys.argv[2] if len(sys.argv) > 2 else None)
+try:
+    brick, mount = os.path.join(base, "brick"), os.path.join(base, "mount")
+    src = os.path.join(brick, "jenkins")
+    os.makedirs(os.path.join(src, "jobs", "a b"))
+    os.makedirs(os.path.join(mount, "jenkins"))
+    with open(os.path.join(src, "config.xml"), "w") as f:
+        f.write("<x/>" * 50000)
+    with open(os.path.join(src, "jobs", "a b", "log \u00e6.txt"), "w") as f:
+        f.write("hello\n")
+    os.chmod(os.path.join(src, "jobs", "a b", "log \u00e6.txt"), 0o600)
+    os.symlink("config.xml", os.path.join(src, "link"))
+    agent["_local_brick"] = lambda volume: {brick} if volume == "gv0" else set()
+    agent["_mounts"] = lambda: [{"source": "Storage.esxi2:/gv0", "target": mount, "fstype": "fuse.glusterfs",
+                                 "options": "rw", "root": "/", "dev": "0:60"}]
+
+    def relay(path, name, size=65536):
+        r = agent["op_brick_read_open"]({"volume": "gv0", "brick": brick, "path": path})
+        w = agent["op_mount_write_open"]({"mount": mount, "name": name, "type": r["type"], "mode": r.get("mode")})
+        while True:
+            chunk = agent["op_stream_read"]({"stream": r["stream"], "size": size})
+            if chunk["eof"]:
+                check("error" not in chunk, "read ended cleanly %r" % chunk)
+                break
+            agent["op_stream_write"]({"stream": w["stream"], "data": chunk["data"]})
+        agent["op_stream_close"]({"stream": w["stream"], "write": True})
+        return r, w
+
+    r, w = relay("/jenkins", "jenkins.from-Storage")
+    dest = os.path.join(mount, "jenkins.from-Storage")
+    check(r["type"] == "directory" and w["path"] == dest, "copy started")
+
+    def tree(root):
+        out = {}
+        for d, dirs, files in os.walk(root):
+            for n in dirs + files:
+                full = os.path.join(d, n)
+                st = os.lstat(full)
+                content = os.readlink(full) if os.path.islink(full) else (
+                    open(full, "rb").read() if os.path.isfile(full) else None)
+                out[os.path.relpath(full, root)] = (oct(st.st_mode), content)
+        return out
+
+    check(tree(src) == tree(dest), "the copy is the same as the brick's")
+    check(agent["_copy_streams"] == {}, "streams closed")
+
+    r, w = relay("/jenkins/config.xml", "config.copy", size=10000)
+    check(r["type"] == "file" and open(os.path.join(mount, "config.copy")).read() == "<x/>" * 50000, "file copy")
+
+    # Refused: over an existing name, outside a GlusterFS mount, out of the brick, not a brick.
+    def refused(fn, req, what):
+        try:
+            agent[fn](req)
+            check(False, "refused: " + what)
+        except (ValueError, OSError):
+            pass
+    refused("op_mount_write_open", {"mount": mount, "name": "jenkins", "type": "directory"}, "existing name")
+    refused("op_mount_write_open", {"mount": base, "name": "x", "type": "directory"}, "not a mount")
+    refused("op_mount_write_open", {"mount": mount, "name": "../escape", "type": "directory"}, "leaving the mount")
+    refused("op_mount_write_open", {"mount": mount, "name": "nodir/x", "type": "file"}, "missing parent")
+    refused("op_brick_read_open", {"volume": "gv0", "brick": brick, "path": "../etc"}, "leaving the brick")
+    refused("op_brick_read_open", {"volume": "gv0", "brick": brick, "path": "/"}, "the brick's root")
+    refused("op_brick_read_open", {"volume": "gv0", "brick": "/etc", "path": "passwd"}, "not a brick")
+    refused("op_brick_read_open", {"volume": "gv0", "brick": brick, "path": "jenkins/link"}, "a symlink")
+
+    # Cancel: tar is stopped, what was written stays for the user to look at.
+    r = agent["op_brick_read_open"]({"volume": "gv0", "brick": brick, "path": "/jenkins"})
+    w = agent["op_mount_write_open"]({"mount": mount, "name": "cancelled", "type": "directory"})
+    agent["op_stream_write"]({"stream": w["stream"],
+                              "data": agent["op_stream_read"]({"stream": r["stream"], "size": 1000})["data"]})
+    check(agent["op_stream_abort"]({"stream": w["stream"]}) == {"aborted": True,
+                                                                  "path": os.path.join(mount, "cancelled")}, "abort")
+    check(agent["op_stream_abort"]({"stream": r["stream"]})["aborted"], "abort read")
+    check(agent["_copy_streams"] == {} and os.path.isdir(os.path.join(mount, "cancelled")), "after cancel")
+finally:
+    shutil.rmtree(base)
+
 print("all tests passed" if failures == 0 else "%d failures" % failures)
 sys.exit(1 if failures else 0)

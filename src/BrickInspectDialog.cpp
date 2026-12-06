@@ -5,6 +5,7 @@
 
 #include <wx/button.h>
 #include <wx/listctrl.h>
+#include <wx/msgdlg.h>
 #include <wx/settings.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
@@ -22,10 +23,12 @@ enum Column { ColBrick, ColHost, ColState, ColType, ColFiles, ColDirs, ColSize, 
 }  // namespace
 
 BrickInspectDialog::BrickInspectDialog(wxWindow* parent, const std::string& volume, const std::string& path,
-                                       std::vector<std::string> hosts, std::vector<std::string> brickOrder)
+                                       std::vector<std::string> hosts, std::vector<std::string> brickOrder,
+                                       std::vector<ClientMount> mounts)
     : wxDialog(parent, wxID_ANY, u("Bricks: " + volume + " " + path), wxDefaultPosition, wxSize(1300, 560),
                wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX),
-      volume_(volume), path_(path), hosts_(std::move(hosts)), brickOrder_(std::move(brickOrder)) {
+      volume_(volume), path_(path), hosts_(std::move(hosts)), brickOrder_(std::move(brickOrder)),
+      mounts_(std::move(mounts)) {
     for (const auto& h : hosts_) results_[h] = std::nullopt;
 
     status_ = new wxStaticText(this, wxID_ANY, "");
@@ -46,7 +49,10 @@ BrickInspectDialog::BrickInspectDialog(wxWindow* parent, const std::string& volu
                                wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2);
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    copy_ = new wxButton(this, wxID_ANY, "&Copy to a Mount...");
+    copy_->SetToolTip("Copy the selected brick's version into the volume, through a client's mount, under a new name");
     auto* refresh = new wxButton(this, wxID_REFRESH, "&Refresh");
+    buttons->Add(copy_, 0, wxRIGHT, 6);
     buttons->Add(refresh);
     buttons->AddStretchSpacer();
     buttons->Add(new wxButton(this, wxID_CLOSE, "Close"));
@@ -61,6 +67,16 @@ BrickInspectDialog::BrickInspectDialog(wxWindow* parent, const std::string& volu
     SetEscapeId(wxID_CLOSE);
     CentreOnParent();
 
+    copy_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { copy(); });
+    auto update = [this](wxListEvent&) {
+        const long sel = list_->GetFirstSelected();
+        copy_->Enable(sel >= 0 && static_cast<std::size_t>(sel) < versions_.size() &&
+                      versions_[static_cast<std::size_t>(sel)].exists &&
+                      versions_[static_cast<std::size_t>(sel)].error.empty() && path_ != "/" && onCopy);
+    };
+    list_->Bind(wxEVT_LIST_ITEM_SELECTED, update);
+    list_->Bind(wxEVT_LIST_ITEM_DESELECTED, update);
+    copy_->Disable();
     refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         setLoading();
         if (onRefresh) onRefresh();
@@ -78,6 +94,28 @@ void BrickInspectDialog::setLoading() {
 void BrickInspectDialog::setResult(const std::string& host, const std::string& error, const nlohmann::json& result) {
     results_[host] = std::make_pair(error, result);
     rebuild();
+}
+
+void BrickInspectDialog::copy() {
+    const long sel = list_->GetFirstSelected();
+    if (sel < 0 || static_cast<std::size_t>(sel) >= versions_.size() || !onCopy) return;
+    if (mounts_.empty()) {
+        wxMessageBox(u("No host in this selection mounts " + volume_ + ": select a group with a client too."),
+                     "Copy to a Mount", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    const BrickVersion& v = versions_[static_cast<std::size_t>(sel)];
+    BrickCopyPlan plan;
+    plan.volume = volume_;
+    plan.entry = path_;
+    plan.sourceHost = v.inventory;
+    plan.sourceName = v.name();
+    plan.brick = v.brick;
+    plan.expectedBytes = v.bytes;
+    plan.expectedFiles = v.files;
+    BrickCopySetupDialog setup(this, plan, mounts_);
+    if (setup.ShowModal() != wxID_OK) return;
+    onCopy(setup.plan());
 }
 
 void BrickInspectDialog::rebuild() {
@@ -98,6 +136,8 @@ void BrickInspectDialog::rebuild() {
             return ia < ib;
         });
 
+    versions_ = versions;
+    copy_->Disable();
     list_->Freeze();
     list_->DeleteAllItems();
     const auto findings = compareBrickVersions(versions, brickOrder_);

@@ -251,6 +251,7 @@ private:
                 GlusterNode c;
                 c.name = host;
                 c.kind = "client mount";
+                c.target = text(m, "target");
                 c.state = m.contains("error") ? text(m, "error") : "mounted";
                 std::set<std::string> servers;
                 std::vector<std::string> via;
