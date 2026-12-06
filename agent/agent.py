@@ -236,12 +236,14 @@ class PtySession(object):
                   "data": base64.b64encode(data).decode("ascii")})
         _, status = os.waitpid(self.pid, 0)
         self.inbox.put(None)
+        # Forget the session before closing its terminal, so a resize or
+        # keystroke arriving now finds no session rather than a closed fd.
+        with _sessions_lock:
+            _sessions.pop(self.sid, None)
         try:
             os.close(self.fd)
         except OSError:
             pass
-        with _sessions_lock:
-            _sessions.pop(self.sid, None)
         msg = {"type": "pty_exit", "session": self.sid}
         if os.WIFSIGNALED(status):
             msg["signal"] = os.WTERMSIG(status)
@@ -264,7 +266,12 @@ class PtySession(object):
                 data = data[n:]
 
     def resize(self, rows, cols):
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        try:
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError as e:
+            # The program just ended and took the terminal with it.
+            if e.errno not in (errno.EBADF, errno.EIO, errno.ENOTTY, errno.ENXIO):
+                raise
 
     def signal(self, signum):
         os.killpg(self.pid, signum)  # the child is a session (and group) leader
