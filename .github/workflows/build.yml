@@ -1,0 +1,68 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config python3 \
+            libwxgtk3.2-dev libvterm-dev nlohmann-json3-dev
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  windows:
+    runs-on: windows-latest
+    # The Windows port is in progress; don't fail the whole run on it yet.
+    continue-on-error: true
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-wxwidgets3.2-msw
+            mingw-w64-ucrt-x86_64-libvterm
+            mingw-w64-ucrt-x86_64-nlohmann-json
+            mingw-w64-ucrt-x86_64-ntldd
+            zip
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+      - name: Build
+        run: cmake --build build
+      - name: Package with DLLs
+        run: |
+          mkdir -p dist/magshell
+          cp build/magshell.exe build/magshell-keys.exe dist/magshell/
+          # Every DLL from the MSYS2 prefix the programs need (recursively).
+          for exe in dist/magshell/*.exe; do
+            ntldd -R "$exe" | grep -i ucrt64 | sed -E 's/.*=> (.*\.dll).*/\1/' | while read -r dll; do
+              cp -n "$(cygpath -u "$dll")" dist/magshell/
+            done
+          done
+          ls -l dist/magshell
+          (cd dist && zip -r magshell-windows-x86_64.zip magshell)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magshell-windows-x86_64
+          path: dist/magshell-windows-x86_64.zip
