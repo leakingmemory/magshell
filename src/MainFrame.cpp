@@ -61,6 +61,7 @@ enum {
     ID_AuditAccounts,
     ID_Storage,
     ID_Containers,
+    ID_Network,
     ID_PrevHost,
     ID_AuditSsh,
     ID_AddGroup,
@@ -180,6 +181,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     hostMenu->Append(ID_Containers, "Show Conta&iners...\tCtrl+Shift+I",
                      "Show the docker and podman containers on the selected connected hosts, and open a shell "
                      "inside one");
+    hostMenu->Append(ID_Network, "Show Net&work...\tCtrl+Shift+N",
+                     "Show the interfaces, bridges, tunnels and addresses of the selected connected hosts");
     hostMenu->AppendSeparator();
     hostMenu->Append(ID_NextHost, "&Next Host in Tab\tCtrl+Shift+PgDn");
     hostMenu->Append(ID_PrevHost, "&Previous Host in Tab\tCtrl+Shift+PgUp");
@@ -302,6 +305,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAccountsDialog(); }, ID_AuditAccounts);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openStorageDialog(); }, ID_Storage);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openContainersDialog(); }, ID_Containers);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openNetworkDialog(); }, ID_Network);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAuditDialog(); }, ID_AuditSsh);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
@@ -1368,6 +1372,65 @@ void MainFrame::openKeysDialog(bool add) {
     readKeys(id);
 }
 
+void MainFrame::openNetworkDialog() {
+    const std::vector<std::string> hosts = selectedHosts();
+    std::size_t connected = 0;
+    for (const auto& h : hosts) connected += stateOf(h) == ConnectionState::Connected;
+    if (connected == 0) {
+        wxMessageBox("None of the selected hosts are connected.", "Network", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+    const std::uint64_t id = nextKeyDialog_++;
+    auto* dlg = new NetworkDialog(this, what, hosts);
+    networkDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { readNetwork(id); };
+    dlg->Show();
+    readNetwork(id);
+}
+
+void MainFrame::readNetwork(std::uint64_t dialogId) {
+    const auto it = networkDialogs_.find(dialogId);
+    if (it == networkDialogs_.end()) return;
+    NetworkDialog* dlg = it->second;
+    if (!dlg) {
+        networkDialogs_.erase(it);
+        return;
+    }
+    auto deliver = [this, dialogId](const std::string& host, NetworkDialog::HostResult r) {
+        const auto d = networkDialogs_.find(dialogId);
+        if (d != networkDialogs_.end() && d->second) d->second->setResult(host, std::move(r));
+    };
+    for (const auto& host : dlg->hosts()) {
+        Connection* conn = connectedConnection(host);
+        if (!conn) {
+            deliver(host, {"not connected", {}, ""});
+            continue;
+        }
+        const bool sent = conn->request({{"op", "network"}}, [this, host, deliver](const json& reply) {
+            NetworkDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+                if (r.error.find("unknown op") != std::string::npos)
+                    r.error = "the host's agent is older than this magshell: reconnect it";
+            } else {
+                try {
+                    const json res = reply.value("result", json::object());
+                    r.system = res.value("system", "");
+                    r.report = buildNetworkReport(res);
+                } catch (const std::exception& e) {
+                    r.error = std::string("unexpected reply: ") + e.what();
+                }
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) deliver(host, {"the connection is closing", {}, ""});
+    }
+}
+
 void MainFrame::openContainersDialog() {
     const std::vector<std::string> hosts = selectedHosts();
     std::size_t connected = 0;
@@ -1821,6 +1884,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_Storage, "Show St&orage...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_Containers, "Show Conta&iners...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_Network, "Show Net&work...")->Enable(st == ConnectionState::Connected);
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
@@ -1838,6 +1902,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_OpenShell, "Open &Shells on Connected Hosts");
         menu.Append(ID_Storage, "Show St&orage of Connected Hosts...");
         menu.Append(ID_Containers, "Show Conta&iners on Connected Hosts...");
+        menu.Append(ID_Network, "Show Net&work of Connected Hosts...");
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");

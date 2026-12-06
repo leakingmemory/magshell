@@ -25,6 +25,7 @@
 #include "SshAuditDialog.h"
 #include "StorageDialog.h"
 #include "ContainersDialog.h"
+#include "NetworkDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -149,6 +150,8 @@ private:
     void openAccountsDialog();
     void openStorageDialog();
     void openContainersDialog();
+    void openNetworkDialog();
+    void readNetwork(std::uint64_t dialogId);
     void readContainers(std::uint64_t dialogId);
     void readStorage(std::uint64_t dialogId);
     void readAccounts(std::uint64_t dialogId);
@@ -205,6 +208,7 @@ private:
     std::map<std::uint64_t, wxWeakRef<AccountsDialog>> accountDialogs_;
     std::map<std::uint64_t, wxWeakRef<StorageDialog>> storageDialogs_;
     std::map<std::uint64_t, wxWeakRef<ContainersDialog>> containerDialogs_;
+    std::map<std::uint64_t, wxWeakRef<NetworkDialog>> networkDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;

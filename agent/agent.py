@@ -1213,6 +1213,222 @@ def op_containers(req):
         user = str(os.geteuid())
     return {"runtimes": runtimes, "user": user}
 
+
+# ---------------------------------------------------------------- network
+
+def _prefix_from_netmask(mask):
+    try:
+        return bin(int(mask, 16) if mask.startswith("0x") else
+                   sum(int(o) << (24 - 8 * i) for i, o in enumerate(mask.split(".")))).count("1")
+    except ValueError:
+        return None
+
+
+def _linux_interfaces():
+    out, err = _tool_output(["ip", "-j", "-d", "addr", "show"])
+    if err:
+        return None, err
+    try:
+        links = json.loads(out)
+    except ValueError:
+        return None, "unexpected output from ip (iproute2 too old for -j?)"
+    result = []
+    for l in links:
+        info = l.get("linkinfo") or {}
+        data = info.get("info_data") or {}
+        kind = info.get("info_kind") or ""
+        if not kind:
+            kind = {"loopback": "loopback", "ether": "ethernet", "none": "tun"}.get(l.get("link_type"),
+                                                                                     l.get("link_type") or "")
+        flags = l.get("flags") or []
+        state = (l.get("operstate") or "").lower()
+        if "UP" not in flags:
+            state = "down (disabled)"
+        elif state in ("down", "lowerlayerdown") or "NO-CARRIER" in flags:
+            state = "no carrier"
+        elif state == "unknown":
+            state = "up"
+        iface = {"name": l.get("ifname", ""), "kind": kind, "state": state, "mtu": l.get("mtu"),
+                 "mac": l.get("address", "") if l.get("link_type") == "ether" else "",
+                 "master": l.get("master", ""), "parent": l.get("link", "") if kind in ("vlan", "macvlan") else "",
+                 "description": l.get("ifalias", ""), "addresses": []}
+        if kind == "vlan" and "id" in data:
+            iface["vlan"] = data["id"]
+        for key in ("local", "remote", "group"):
+            if data.get(key):
+                iface["tunnel_" + ("remote" if key == "group" else key)] = data[key]
+        if kind in ("vxlan", "geneve") and data.get("id") is not None:
+            iface["vni"] = data["id"]
+        for a in l.get("addr_info") or []:
+            if a.get("local"):
+                iface["addresses"].append({"family": "inet6" if a.get("family") == "inet6" else "inet",
+                                           "address": a["local"], "prefix": a.get("prefixlen")})
+        result.append(iface)
+    return result, None
+
+
+def _freebsd_interfaces(text):
+    """`ifconfig -a`, in the same shape as on Linux."""
+    result, cur = [], None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            name, _, rest = line.partition(": ")
+            flags = rest[rest.find("<") + 1:rest.find(">")].split(",") if "<" in rest else []
+            mtu = None
+            if " mtu " in rest:
+                try:
+                    mtu = int(rest.split(" mtu ")[1].split()[0])
+                except ValueError:
+                    pass
+            cur = {"name": name, "kind": "", "state": "up" if "UP" in flags else "down (disabled)", "mtu": mtu,
+                   "mac": "", "master": "", "parent": "", "description": "", "addresses": [], "members": [],
+                   "groups": [], "loopback": "LOOPBACK" in flags}
+            result.append(cur)
+            continue
+        if cur is None:
+            continue
+        p = line.split()
+        if not p:
+            continue
+        key = p[0]
+        if key == "inet" and len(p) >= 2:
+            prefix = _prefix_from_netmask(p[p.index("netmask") + 1]) if "netmask" in p else None
+            cur["addresses"].append({"family": "inet", "address": p[1], "prefix": prefix})
+        elif key == "inet6" and len(p) >= 2:
+            prefix = int(p[p.index("prefixlen") + 1]) if "prefixlen" in p else None
+            cur["addresses"].append({"family": "inet6", "address": p[1].split("%")[0], "prefix": prefix})
+        elif key in ("ether", "hwaddr") and len(p) >= 2 and not cur["mac"]:
+            cur["mac"] = p[1]
+        elif key == "groups:":
+            cur["groups"] = p[1:]
+        elif key == "member:" and len(p) >= 2:
+            cur["members"].append(p[1])
+        elif key == "laggport:" and len(p) >= 2:
+            cur["members"].append(p[1])
+        elif key == "status:" and len(p) >= 2 and cur["state"] == "up":
+            cur["state"] = "up" if p[1] == "active" else "no carrier" if p[1] == "no" else " ".join(p[1:])
+        elif key == "description:":
+            cur["description"] = line.split("description:", 1)[1].strip()
+        elif key == "tunnel" and "-->" in p:
+            i = p.index("-->")
+            cur["tunnel_local"], cur["tunnel_remote"] = p[i - 1], p[i + 1]
+        elif key == "vlan:" and len(p) >= 2:
+            cur["vlan"] = int(p[1]) if p[1].isdigit() else p[1]
+            if "interface:" in p:
+                cur["parent"] = p[p.index("interface:") + 1]
+        elif key == "vxlan" and "vni" in p:
+            cur["vni"] = p[p.index("vni") + 1]
+            if "remote" in p:
+                cur["tunnel_remote"] = p[p.index("remote") + 1].split(":")[0]
+            if "local" in p:
+                cur["tunnel_local"] = p[p.index("local") + 1].split(":")[0]
+    kinds = ("bridge", "lagg", "vlan", "gif", "gre", "wg", "tun", "tap", "epair", "vxlan", "lo", "pflog", "pfsync",
+             "enc", "bridge", "carp", "ovpns", "ovpnc", "ng")
+    names = {i["name"]: i for i in result}
+    for i in result:
+        kind = next((g for g in i["groups"] if g in kinds), "")
+        if not kind:
+            base = i["name"].rstrip("0123456789").rstrip("ab") if i["name"].startswith("epair") else \
+                i["name"].rstrip("0123456789")
+            kind = base if base in kinds else ("loopback" if i["loopback"] else "ethernet" if i["mac"] else base)
+        i["kind"] = {"lo": "loopback", "wg": "wireguard", "lagg": "bond", "gif": "gif", "epair": "veth"}.get(kind, kind)
+        for m in i["members"]:
+            if m in names:
+                names[m]["master"] = i["name"]
+        del i["loopback"]
+    return result
+
+
+def _ovs():
+    """Open vSwitch bridges with their ports, and each interface's type and
+    options (remote_ip of a tunnel port, peer of a patch port)."""
+    out, err = _tool_output(["ovs-vsctl", "list-br"])
+    if err:
+        return None, err
+    bridges = []
+    for br in out.split():
+        ports, _ = _tool_output(["ovs-vsctl", "list-ports", br])
+        bridges.append({"name": br, "ports": (ports or "").split()})
+    out, err = _tool_output(["ovs-vsctl", "-f", "json", "-d", "bare", "--columns=name,type,options",
+                             "list", "Interface"])
+    interfaces = {}
+    if not err:
+        try:
+            for row in json.loads(out).get("data", []):
+                name, typ, options = row[0], row[1], row[2]
+                opts = {}
+                if isinstance(options, list) and len(options) == 2 and options[0] == "map":
+                    opts = {k: v for k, v in options[1]}
+                interfaces[name] = {"type": typ if isinstance(typ, str) else "", "options": opts}
+        except (ValueError, IndexError, TypeError):
+            pass
+    return {"bridges": bridges, "interfaces": interfaces}, None
+
+
+def _wireguard():
+    """WireGuard interfaces and peers from `wg show all dump`, without the
+    private key (nor preshared keys)."""
+    out, err = _tool_output(["wg", "show", "all", "dump"])
+    if err:
+        return None, err
+    ifaces = {}
+    for line in out.splitlines():
+        p = line.split("\t")
+        if len(p) == 5:  # interface: name, private key, public key, listen port, fwmark
+            ifaces[p[0]] = {"public_key": p[2], "listen_port": p[3], "peers": []}
+        elif len(p) >= 9 and p[0] in ifaces:  # peer: ..., public, preshared, endpoint, ips, handshake, rx, tx, keepalive
+            ifaces[p[0]]["peers"].append({
+                "public_key": p[1], "endpoint": "" if p[3] == "(none)" else p[3],
+                "allowed_ips": "" if p[4] == "(none)" else p[4],
+                "latest_handshake": int(p[5]) if p[5].isdigit() else 0,
+                "rx": int(p[6]) if p[6].isdigit() else 0, "tx": int(p[7]) if p[7].isdigit() else 0})
+    return ifaces, None
+
+
+def op_network(req):
+    """Interfaces with their kind, state, addresses and relations (bridge,
+    bond, vlan parent, tunnel endpoints), Open vSwitch, WireGuard peers and
+    the default routes."""
+    import time
+    result = {"system": platform.system(), "now": int(time.time()), "errors": {}, "routes": []}
+    if result["system"] == "Linux":
+        ifaces, err = _linux_interfaces()
+        if err:
+            result["errors"]["ip"] = err
+        for fam in ("-4", "-6"):
+            out, rerr = _tool_output(["ip", "-j", fam, "route", "show", "default"])
+            try:
+                for r in json.loads(out) if out and not rerr else []:
+                    result["routes"].append({"family": "inet6" if fam == "-6" else "inet",
+                                             "gateway": r.get("gateway", ""), "dev": r.get("dev", "")})
+            except ValueError:
+                pass
+    else:
+        out, err = _tool_output(["ifconfig", "-a"])
+        ifaces = _freebsd_interfaces(out) if not err else None
+        if err:
+            result["errors"]["ifconfig"] = err
+        for fam in ("inet", "inet6"):
+            out, rerr = _tool_output(["netstat", "-rn", "-f", fam])
+            for line in (out or "").splitlines():
+                p = line.split()
+                if len(p) >= 4 and p[0] == "default":
+                    result["routes"].append({"family": fam, "gateway": p[1], "dev": p[3]})
+    result["interfaces"] = ifaces or []
+    if _find_tool("ovs-vsctl"):
+        ovs, err = _ovs()
+        if err:
+            result["errors"]["ovs"] = err
+        else:
+            result["ovs"] = ovs
+    if _find_tool("wg") and any(i["kind"] == "wireguard" for i in result["interfaces"]):
+        wg, err = _wireguard()
+        if err:
+            result["errors"]["wireguard"] = err
+        else:
+            result["wireguard"] = wg
+    return result
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
@@ -1222,6 +1438,7 @@ OPS = {
     "accounts_audit": op_accounts_audit,
     "storage": op_storage,
     "containers": op_containers,
+    "network": op_network,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,
