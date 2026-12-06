@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- magshell: a shell prompt with a magic wand -->
+  <defs>
+    <linearGradient id="bg" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="248">
+      <stop offset="0" stop-color="#4a33a0"/>
+      <stop offset="1" stop-color="#1a1240"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <!-- terminal window -->
+  <rect x="34" y="58" width="168" height="134" rx="16" fill="#0c0b1c" stroke="#a99cf0" stroke-width="5"/>
+  <path d="M 36.5 82 H 199.5" stroke="#a99cf0" stroke-width="4"/>
+  <circle cx="52" cy="70" r="4.5" fill="#a99cf0"/>
+  <circle cx="66" cy="70" r="4.5" fill="#a99cf0"/>
+  <!-- prompt -->
+  <path d="M 60 110 L 86 130 L 60 150" fill="none" stroke="#7ee787" stroke-width="13"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 96 156 H 126" fill="none" stroke="#7ee787" stroke-width="13" stroke-linecap="round"/>
+  <!-- wand: dark shaft with a light outline, white tip -->
+  <path d="M 120 230 L 194 132" stroke="#c9bdff" stroke-width="18" stroke-linecap="round"/>
+  <path d="M 120 230 L 194 132" stroke="#120d26" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 181 149 L 194 132" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/>
+  <path d="M 120 230 L 127 221" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/>
+  <!-- sparkles -->
+  <path d="M 208 76 Q 208 112 244 112 Q 208 112 208 148 Q 208 112 172 112 Q 208 112 208 76 Z" fill="#ffd75e"/>
+  <path d="M 168 30 Q 168 46 184 46 Q 168 46 168 62 Q 168 46 152 46 Q 168 46 168 30 Z" fill="#ffd75e"/>
+  <path d="M 228 168 Q 228 178 238 178 Q 228 178 228 188 Q 228 178 218 178 Q 228 178 228 168 Z" fill="#ffe9a8"/>
+</svg>

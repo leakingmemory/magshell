@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=magshell
+GenericName=Ansible Host Shell
+Comment=Browse hosts from an Ansible inventory and run commands on them
+Exec=magshell %f
+Icon=magshell
+Terminal=false
+Categories=System;Network;RemoteAccess;
+Keywords=ssh;ansible;inventory;terminal;shell;

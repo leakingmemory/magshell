@@ -2,6 +2,8 @@
 
 #include <wx/aboutdlg.h>
 #include <wx/artprov.h>
+#include <wx/bmpbndl.h>
+#include <wx/iconbndl.h>
 #include <wx/datetime.h>
 #include <wx/aui/auibook.h>
 #include <wx/filedlg.h>
@@ -17,6 +19,7 @@
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
 
+#include "AppIcon.h"
 #include "KeysDialog.h"
 #include "SshAudit.h"
 #include "SshAuditDialog.h"
@@ -43,6 +46,22 @@ enum {
     ID_PrevHost,
     ID_AuditSsh,
 };
+
+// The application icon at the sizes window managers ask for.
+const wxIconBundle& appIcons() {
+    static const wxIconBundle icons = [] {
+        const std::string svg(kAppIconSvg);
+        const wxBitmapBundle bundle = wxBitmapBundle::FromSVG(svg.c_str(), wxSize(256, 256));
+        wxIconBundle b;
+        for (const int n : {16, 24, 32, 48, 64, 128, 256}) {
+            wxIcon icon;
+            icon.CopyFromBitmap(bundle.GetBitmap(wxSize(n, n)));
+            b.AddIcon(icon);
+        }
+        return b;
+    }();
+    return icons;
+}
 
 // Icons in the command tabs' host lists.
 enum StatusIcon { StatusRunning, StatusOk, StatusFailed };
@@ -104,6 +123,7 @@ wxString describeInfo(const json& info) {
 MainFrame::MainFrame(std::filesystem::path inventoryPath)
     : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(1280, 800)),
       inventoryPath_(std::move(inventoryPath)) {
+    SetIcons(appIcons());
     auto* fileMenu = new wxMenu;
     // Shortcuts use Ctrl+Shift so plain Ctrl/F-keys keep working inside terminals.
     fileMenu->Append(wxID_OPEN, "&Open Inventory...\tCtrl+Shift+O");
@@ -757,6 +777,7 @@ void MainFrame::onQuit(wxCommandEvent&) { Close(true); }
 void MainFrame::onAbout(wxCommandEvent&) {
     wxAboutDialogInfo info;
     info.SetName("magshell");
+    info.SetIcon(appIcons().GetIcon(wxSize(128, 128)));
     info.SetDescription("Browse hosts from an Ansible inventory and run commands on them.");
     wxAboutBox(info, this);
 }

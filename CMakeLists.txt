@@ -22,6 +22,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AGENT_PY})
 file(READ ${AGENT_PY} MAGSHELL_AGENT_SOURCE)
 configure_file(src/AgentSource.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AgentSource.h @ONLY)
 
+# Embed the application icon; wxWidgets renders it at each size needed.
+set(ICON_SVG ${CMAKE_CURRENT_SOURCE_DIR}/assets/magshell.svg)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ICON_SVG})
+file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
+configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
+
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
 add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp)
 target_include_directories(magshell_core
@@ -39,7 +45,29 @@ pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
 
 add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
+target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
+
+include(GNUInstallDirs)
+install(TARGETS magshell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES assets/magshell.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES assets/magshell.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+# GTK and GNOME Shell trust icon-theme.cache as long as the theme's top
+# directory is unchanged, so a new icon stays invisible until the cache is
+# rebuilt. Packagers (DESTDIR set) leave this to the package manager.
+install(CODE [[
+    if(NOT "$ENV{DESTDIR}")
+        find_program(GTK_UPDATE_ICON_CACHE NAMES gtk-update-icon-cache gtk4-update-icon-cache)
+        set(theme "${CMAKE_INSTALL_PREFIX}/share/icons/hicolor")
+        if(GTK_UPDATE_ICON_CACHE AND EXISTS "${theme}/index.theme")
+            execute_process(COMMAND "${GTK_UPDATE_ICON_CACHE}" -f -t -q "${theme}")
+        endif()
+        find_program(UPDATE_DESKTOP_DATABASE update-desktop-database)
+        if(UPDATE_DESKTOP_DATABASE)
+            execute_process(COMMAND "${UPDATE_DESKTOP_DATABASE}" -q "${CMAKE_INSTALL_PREFIX}/share/applications")
+        endif()
+    endif()
+]])
 
 include(CTest)
 if(BUILD_TESTING)
