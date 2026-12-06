@@ -21,9 +21,6 @@ import sys
 
 _tty_in = os.dup(0)
 _tty_out = os.dup(1)
-_null = os.open(os.devnull, os.O_RDWR)
-for _fd in (0, 1, 2):
-    os.dup2(_null, _fd)
 
 
 class _FramedIn(io.RawIOBase):
@@ -76,6 +73,12 @@ _streams = (
     io.TextIOWrapper(io.BufferedWriter(_FramedOut(b"E")), encoding="utf-8", line_buffering=True),
 )
 sys.stdin, sys.stdout, sys.stderr = _streams
+
+# Only now, with errors framed, take the terminal off descriptors 0-2.
+_null = os.open(os.devnull, os.O_RDWR)
+for _fd in (0, 1, 2):
+    os.dup2(_null, _fd)
+sys.stderr.write("magshell tty glue running\n")
 
 _n = int(sys.stdin.buffer.readline())
 exec(sys.stdin.buffer.read(_n), {"__name__": "__main__"})

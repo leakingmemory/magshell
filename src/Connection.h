@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -154,6 +155,11 @@ private:
     std::thread reader_;
     std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
 };
+
+// One line of the su tunnel's output (see agent/tty_glue.py): 'O' or 'E' and
+// the decoded bytes, or nullopt if it isn't a frame. Control characters the
+// terminal adds anywhere in it are ignored (and returned in `dropped`).
+std::optional<std::pair<char, std::string>> parseTtyFrame(std::string line, std::string* dropped = nullptr);
 
 // Running the agent as another user (normally root), like Ansible's "become".
 struct BecomeOptions {

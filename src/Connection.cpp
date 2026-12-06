@@ -43,7 +43,11 @@ constexpr const char* kBecomeSuMarker = "MAGSHELL-BECOME-SU";
 // echo or signals), the ready marker, then one base64 line holding the glue,
 // which takes over. No quotes: it passes through the target user's shell.
 constexpr const char* kTtyStage2 =
-    "import sys,tty,base64;tty.setraw(0);print(" MAGSHELL_READY ",flush=True);"
+    "import sys,tty,termios,base64;tty.setraw(0);"
+    // raw mode keeps IMAXBEL, with which FreeBSD rings the bell into our
+    // output whenever the input queue fills up
+    "a=termios.tcgetattr(0);a[0]&=~termios.IMAXBEL;termios.tcsetattr(0,termios.TCSANOW,a);"
+    "print(" MAGSHELL_READY ",flush=True);"
     "exec(base64.b64decode(sys.stdin.buffer.raw.readline()))";
 
 // User names and become methods end up in the shell script unquoted.
@@ -170,6 +174,27 @@ std::string showPending(const std::string& pending) {
 }
 
 }  // namespace
+
+std::optional<std::pair<char, std::string>> parseTtyFrame(std::string line, std::string* dropped) {
+    // The terminal may add control characters (FreeBSD's rings the bell when
+    // its input queue fills): base64 has none, so drop them; then it is a
+    // frame only if it's a tag followed by base64.
+    auto isControl = [](char c) {
+        const auto u = static_cast<unsigned char>(c);
+        return u < 0x20 || u == 0x7f;
+    };
+    // Anywhere in the line: a bell, say, can land in the middle of a frame.
+    std::string noise, kept;
+    for (const char c : line) (isControl(c) ? noise : kept) += c;
+    line = std::move(kept);
+    if (line.empty() || (line[0] != 'O' && line[0] != 'E')) return std::nullopt;
+    if (!std::all_of(line.begin() + 1, line.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '/' || c == '=';
+        }))
+        return std::nullopt;
+    if (dropped) *dropped = noise;
+    return std::make_pair(line[0], base64Decode(line.substr(1)));
+}
 
 const char* toString(ConnectionState state) {
     switch (state) {
@@ -634,6 +659,9 @@ void Connection::run() {
     bool tunnel = false, tunnelOpened = false, tunnelUp = false, answerToTunnel = false;
     std::string tunnelUser, tunnelPre, tunnelFrames, tunnelOut, tunnelErr, tunnelLast;
     std::vector<std::string> secrets;  // sent into the pty: never logged, should su echo them
+    std::size_t tunnelFrameCount = 0;
+    bool tunnelNoiseLogged = false;
+    auto tunnelUpAt = started;
     std::int64_t tunnelSid = 0;
     // Types text into the su pty, through the first agent.
     auto ptyInputRaw = [&](const std::string& text) {
@@ -659,6 +687,7 @@ void Connection::run() {
                 if (line == kReadyMarker) {
                     // The target user's Python is up, its terminal raw: send the glue, then the agent.
                     tunnelUp = true;
+                    tunnelUpAt = Clock::now();
                     for (auto& sec : secrets) std::fill(sec.begin(), sec.end(), '\0');
                     secrets.clear();
                     wipePassword();
@@ -687,10 +716,20 @@ void Connection::run() {
         while ((pos = tunnelFrames.find('\n')) != std::string::npos) {
             std::string frame = tunnelFrames.substr(0, pos);
             tunnelFrames.erase(0, pos + 1);
-            if (!frame.empty() && frame.back() == '\r') frame.pop_back();
-            if (frame.size() < 2) continue;
-            std::string& stream = frame[0] == 'E' ? tunnelErr : tunnelOut;
-            stream += base64Decode(frame.substr(1));
+            std::string dropped;
+            const auto parsed = parseTtyFrame(frame, &dropped);
+            if (!parsed) {
+                // Something else wrote to the terminal (an error message, say).
+                if (!frame.empty()) log("terminal: " + frame);
+                continue;
+            }
+            if (!dropped.empty() && !tunnelNoiseLogged) {
+                tunnelNoiseLogged = true;
+                log("ignoring control characters the terminal adds: \"" + showPending(dropped) + "\"");
+            }
+            ++tunnelFrameCount;
+            std::string& stream = parsed->first == 'E' ? tunnelErr : tunnelOut;
+            stream += parsed->second;
             std::size_t nl;
             while ((nl = stream.find('\n')) != std::string::npos) {
                 const std::string line = stream.substr(0, nl);
@@ -746,7 +785,10 @@ void Connection::run() {
     // Where start-up got to, and what the host printed last without a newline.
     auto startupStage = [&]() -> std::string {
         std::string stage;
-        if (tunnel && !tunnelUp)
+        if (tunnel && tunnelUp && !sawHello)
+            stage = "the agent was sent through su's terminal, but it never reported in (" +
+                    std::to_string(tunnelFrameCount) + " frames back)";
+        else if (tunnel && !tunnelUp)
             stage = !tunnelOpened ? "the first agent never reported in"
                     : passwordSent ? "the password was sent to su, but it never started Python"
                                    : "no password prompt from su";
@@ -759,6 +801,7 @@ void Connection::run() {
         if (!outBuf.empty()) pending += " stdout \"" + showPending(outBuf) + "\"";
         if (!errBuf.empty()) pending += " stderr \"" + showPending(errBuf) + "\"";
         if (!tunnelPre.empty()) pending += " terminal \"" + showPending(tunnelPre) + "\"";
+        if (!tunnelFrames.empty()) pending += " terminal \"" + showPending(tunnelFrames) + "\"";
         if (!pending.empty()) stage += (stage.empty() ? "" : "; ") + std::string("unfinished output:") + pending;
         return stage;
     };
@@ -940,6 +983,11 @@ void Connection::run() {
                 Clock::now() - passwordSentAt > std::chrono::seconds(20)) {
                 slowLogged = true;
                 log("still waiting after the password: " + startupStage());
+            }
+            if (!timedOut && tunnelUp && !sawHello && !slowLogged &&
+                Clock::now() - tunnelUpAt > std::chrono::seconds(20)) {
+                slowLogged = true;
+                log("still waiting: " + startupStage());
             }
             if (timedOut || graceOver) {
                 terminateProcess();

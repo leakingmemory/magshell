@@ -211,6 +211,21 @@ int main(int, char** argv0) {
         CHECK(buildConnectCommand("x", {{"ansible_host", "{{ lookup('x') }}"}}, &error).empty());
     }
 
+    // su tunnel frames, with control characters a terminal may add around them
+    {
+        std::string dropped;
+        auto f = parseTtyFrame("OaGVsbG8K");
+        CHECK(f && f->first == 'O' && f->second == "hello\n");
+        f = parseTtyFrame(std::string("\x0f" "\x00" "EaGk=" "\r", 8), &dropped);
+        CHECK(f && f->first == 'E' && f->second == "hi" && dropped.size() == 3);
+        f = parseTtyFrame("Oa" "\x07" "GVsbG8K", &dropped);  // a bell in the middle
+        CHECK(f && f->second == "hello\n" && dropped == "\x07");
+        CHECK(!parseTtyFrame("Error: something went wrong"));  // a message, not a frame
+        CHECK(!parseTtyFrame("Traceback (most recent call last):"));
+        CHECK(!parseTtyFrame(""));
+        CHECK(!parseTtyFrame("\r"));
+    }
+
     // Full round trip through the agent
     {
         std::string error;
