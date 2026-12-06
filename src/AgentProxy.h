@@ -31,14 +31,17 @@ public:
     void setUpstream(const std::string& upstream);
     std::string upstream() const;
     const std::string& socketPath() const { return socket_; }
-    bool running() const { return listenFd_ >= 0; }
+    bool running() const { return running_; }
 
 private:
     void acceptLoop();
-    void serve(int client, std::uint64_t id);
+    // `client` is a socket (POSIX) or pipe HANDLE (Windows).
+    void serve(std::intptr_t client, std::uint64_t id);
     void reapFinished();
 
-    int listenFd_ = -1;
+    std::atomic<bool> running_{false};
+    int listenFd_ = -1;            // POSIX: the listening socket
+    void* stopEvent_ = nullptr;    // Windows: signalled by stop() to wake every wait
     std::string dir_;
     std::string socket_;
     std::atomic<bool> stopping_{false};
@@ -51,7 +54,7 @@ private:
 
     std::mutex clientsMutex_;  // guards the three below
     std::map<std::uint64_t, std::thread> clients_;
-    std::map<std::uint64_t, std::vector<int>> clientFds_;  // to unblock them on stop()
+    std::map<std::uint64_t, std::vector<std::intptr_t>> clientFds_;  // POSIX: to unblock them on stop()
     std::vector<std::uint64_t> finished_;
     std::uint64_t nextClient_ = 1;
 };

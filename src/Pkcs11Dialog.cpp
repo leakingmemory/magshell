@@ -46,8 +46,13 @@ Pkcs11Dialog::Pkcs11Dialog(wxWindow* parent, bool add, const std::vector<std::st
     path_->Bind(wxEVT_TEXT, [update](wxCommandEvent&) { update(); });
     path_->Bind(wxEVT_COMBOBOX, [update](wxCommandEvent&) { update(); });
     browse->Bind(wxEVT_BUTTON, [this, update](wxCommandEvent&) {
+#ifdef __WXMSW__
+        wxFileDialog dlg(this, "Choose a PKCS#11 module", "", "",
+                         "PKCS#11 modules (*.dll)|*.dll|All files (*.*)|*.*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+#else
         wxFileDialog dlg(this, "Choose a PKCS#11 module", "/usr/lib64/pkcs11", "",
                          "PKCS#11 modules (*.so)|*.so|All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+#endif
         if (dlg.ShowModal() == wxID_OK) path_->SetValue(dlg.GetPath());
         update();
     });

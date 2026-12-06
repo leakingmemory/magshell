@@ -1,0 +1,10 @@
+// Windows resources: the program icon, and wxWidgets' standard resources with
+// a manifest for modern common controls and per-monitor DPI awareness.
+// Generated into the build directory by CMake (for the icon's absolute path).
+
+// "aaaa" sorts first, so Explorer and the taskbar use this icon.
+aaaa ICON "@MAGSHELL_ICO@"
+
+#define wxUSE_RC_MANIFEST 1
+#define wxUSE_DPI_AWARE_MANIFEST 2
+#include "wx/msw/wx.rc"

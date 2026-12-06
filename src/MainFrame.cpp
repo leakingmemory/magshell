@@ -261,8 +261,13 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { choosePkcs11Provider(false); }, ID_AgentPkcs11Remove);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-K"}, "keys from the security key"); }, ID_AgentSecurityKey);
     Bind(wxEVT_MENU, &MainFrame::onReturnToSessionAgent, this, ID_AgentSession);
+#ifdef __WXMSW__
+    // Windows' agent is a system service; magshell can't run one of its own there.
+    Bind(wxEVT_UPDATE_UI, [](wxUpdateUIEvent& e) { e.Enable(false); }, ID_AgentPrivate);
+#else
     Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && !agent_->usingPrivate()); },
          ID_AgentPrivate);
+#endif
     Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && agent_->usingPrivate()); },
          ID_AgentSession);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-l"}, "list"); }, ID_AgentList);
