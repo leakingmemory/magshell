@@ -92,7 +92,11 @@ private:
     void addKeys(const wxString& text);
     bool loading() const;
 
-    void refillFilter();
+    void refillFilters();
+    // Entries the Host and Account filters let through, in display order.
+    std::vector<std::string> shownEntries() const;
+    bool shown(const std::string& entry) const;
+    std::string hostOf(const std::string& entry) const;
     // "hosts" or, once any host is listed by account, "accounts".
     wxString noun(std::size_t n) const;
 
@@ -103,7 +107,9 @@ private:
     std::vector<KeyRow> rows_;     // all keys, sorted
     std::vector<std::size_t> shown_;  // indices into rows_ shown in keys_
 
-    wxChoice* filter_ = nullptr;   // all hosts, or keys on one host
+    wxChoice* hostFilter_ = nullptr;     // all hosts, or one
+    wxChoice* accountFilter_ = nullptr;  // all accounts, or one user name (on any host)
+    std::vector<std::string> accountNames_;  // accountFilter_ item i+1
     wxListView* keys_ = nullptr;
     wxListView* detail_ = nullptr;
     wxListView* problems_ = nullptr;

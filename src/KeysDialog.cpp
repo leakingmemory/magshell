@@ -67,10 +67,13 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
     }
 
     auto* top = new wxBoxSizer(wxHORIZONTAL);
-    top->Add(new wxStaticText(this, wxID_ANY, "Show keys on:"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
-    filter_ = new wxChoice(this, wxID_ANY);
-    refillFilter();
-    top->Add(filter_, 0, wxALIGN_CENTER_VERTICAL);
+    top->Add(new wxStaticText(this, wxID_ANY, "&Host:"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    hostFilter_ = new wxChoice(this, wxID_ANY);
+    top->Add(hostFilter_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
+    top->Add(new wxStaticText(this, wxID_ANY, "A&ccount:"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    accountFilter_ = new wxChoice(this, wxID_ANY);
+    top->Add(accountFilter_, 0, wxALIGN_CENTER_VERTICAL);
+    refillFilters();
     status_ = new wxStaticText(this, wxID_ANY, "");
     top->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, 16);
 
@@ -129,7 +132,8 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
     Layout();
     split->SetSashPosition(split->GetSize().y / 2);
 
-    filter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { rebuild(); });
+    hostFilter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { rebuild(); });
+    accountFilter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { rebuild(); });
     keys_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { showDetail(); });
     keys_->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) { showDetail(); });
     copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { copySelectedKey(); });
@@ -186,7 +190,7 @@ void KeysDialog::setAccounts(const std::string& host, const std::vector<std::str
     for (const auto& e : entries) results_[e] = std::nullopt;
     old = entries;
     hosts_ = std::move(next);
-    refillFilter();
+    refillFilters();
     rebuild();
 }
 
@@ -196,17 +200,72 @@ wxString KeysDialog::noun(std::size_t n) const {
     return accounts ? (n == 1 ? "account" : "accounts") : (n == 1 ? "host" : "hosts");
 }
 
-void KeysDialog::refillFilter() {
-    const wxString current = filter_->GetSelection() > 0 ? filter_->GetStringSelection() : wxString();
-    filter_->Clear();
-    filter_->Append(wxString::Format("all %zu ", hosts_.size()) + noun(hosts_.size()));
-    int select = 0;
-    for (const auto& h : hosts_) {
-        const int i = filter_->Append(u(h));
-        if (u(h) == current) select = i;
+std::string KeysDialog::hostOf(const std::string& entry) const {
+    for (const auto& [host, entries] : entriesOf_)
+        if (std::find(entries.begin(), entries.end(), entry) != entries.end()) return host;
+    return entry;
+}
+
+bool KeysDialog::shown(const std::string& entry) const {
+    const int h = hostFilter_ ? hostFilter_->GetSelection() : 0;
+    if (h > 0 && hostOf(entry) != baseHosts_[static_cast<std::size_t>(h - 1)]) return false;
+    const int a = accountFilter_ ? accountFilter_->GetSelection() : 0;
+    if (a > 0) {
+        const auto it = results_.find(entry);
+        if (it == results_.end() || !it->second || it->second->user != accountNames_[static_cast<std::size_t>(a - 1)])
+            return false;
     }
-    filter_->SetSelection(select);
-    filter_->InvalidateBestSize();
+    return true;
+}
+
+std::vector<std::string> KeysDialog::shownEntries() const {
+    std::vector<std::string> out;
+    for (const auto& e : hosts_)
+        if (shown(e)) out.push_back(e);
+    return out;
+}
+
+void KeysDialog::refillFilters() {
+    // Hosts: as the dialog was opened.
+    const wxString host = hostFilter_->GetSelection() > 0 ? hostFilter_->GetStringSelection() : wxString();
+    hostFilter_->Clear();
+    hostFilter_->Append(wxString::Format("all %zu host%s", baseHosts_.size(), baseHosts_.size() == 1 ? "" : "s"));
+    int select = 0;
+    for (const auto& h : baseHosts_) {
+        const int i = hostFilter_->Append(u(h));
+        if (u(h) == host) select = i;
+    }
+    hostFilter_->SetSelection(select);
+
+    // Accounts: every user name read so far, on any host.
+    std::set<std::string> names;
+    for (const auto& [entry, result] : results_)
+        if (result && !result->user.empty()) names.insert(result->user);
+    const std::string account = accountFilter_->GetSelection() > 0
+                                    ? accountNames_[static_cast<std::size_t>(accountFilter_->GetSelection() - 1)]
+                                    : std::string();
+    accountNames_.assign(names.begin(), names.end());
+    // root first: it is usually the account of most interest
+    if (const auto it = std::find(accountNames_.begin(), accountNames_.end(), "root"); it != accountNames_.end())
+        std::rotate(accountNames_.begin(), it, it + 1);
+    accountFilter_->Clear();
+    accountFilter_->Append(wxString::Format("all %zu account%s", accountNames_.size(),
+                                            accountNames_.size() == 1 ? "" : "s"));
+    select = 0;
+    for (const auto& n : accountNames_) {
+        const int i = accountFilter_->Append(u(n));
+        if (n == account) select = i;
+    }
+    // A chosen account that no longer exists stays chosen (shows nothing) until changed.
+    if (!account.empty() && select == 0) {
+        accountNames_.push_back(account);
+        select = accountFilter_->Append(u(account));
+    }
+    accountFilter_->SetSelection(select);
+    hostFilter_->InvalidateBestSize();
+    accountFilter_->InvalidateBestSize();
+    if (GetSizer()) Layout();
+
     // Column headers follow: hosts, or accounts once a host is listed by account.
     wxListItem col;
     col.SetMask(wxLIST_MASK_TEXT);
@@ -227,6 +286,7 @@ void KeysDialog::setResult(const std::string& host, HostResult result) {
     const auto it = results_.find(host);
     if (it == results_.end()) return;
     it->second = std::move(result);
+    refillFilters();  // its account may be new
     rebuild();
     if (addWhenLoaded_ && !loading()) {
         addWhenLoaded_ = false;
@@ -273,12 +333,11 @@ void KeysDialog::rebuild() {
         return a.commonComment() < b.commonComment();
     });
 
+    // Counts and the list follow the Host and Account filters.
+    const std::vector<std::string> visible = shownEntries();
     std::size_t readable = 0;
-    for (const auto& [host, result] : results_)
-        if (result && result->error.empty()) ++readable;
-
-    const int f = filter_->GetSelection();
-    const std::string onlyHost = f > 0 ? hosts_[static_cast<std::size_t>(f - 1)] : std::string();
+    for (const auto& e : visible)
+        if (const auto& r = results_.at(e); r && r->error.empty()) ++readable;
 
     keys_->Freeze();
     keys_->DeleteAllItems();
@@ -286,14 +345,16 @@ void KeysDialog::rebuild() {
     long reselect = -1;
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         const KeyRow& row = rows_[i];
-        if (!onlyHost.empty() && !row.onHost.count(onlyHost)) continue;
+        std::size_t on = 0;
+        for (const auto& e : visible) on += row.onHost.count(e);
+        if (on == 0) continue;
         const long item = keys_->InsertItem(keys_->GetItemCount(), keyKind(row.type, row.bits));
         keys_->SetItem(item, 1, u(row.fingerprint));
         wxString comment = u(row.commonComment());
         if (const std::size_t n = row.commentCount(); n > 1)
             comment += wxString::Format("  (+%zu other comment%s)", n - 1, n > 2 ? "s" : "");
         keys_->SetItem(item, 2, comment);
-        keys_->SetItem(item, 3, wxString::Format("%zu of %zu", row.onHost.size(), readable));
+        keys_->SetItem(item, 3, wxString::Format("%zu of %zu", on, readable));
         shown_.push_back(i);
         if (row.identity == selected) reselect = item;
     }
@@ -302,7 +363,7 @@ void KeysDialog::rebuild() {
 
     problems_->Freeze();
     problems_->DeleteAllItems();
-    for (const auto& host : hosts_) {
+    for (const auto& host : visible) {
         const auto& result = results_[host];
         if (!result) continue;
         if (!result->error.empty()) {
@@ -337,9 +398,10 @@ void KeysDialog::showDetail() {
     if (key) {
         // Hosts that have the key first, then those that don't, then the rest.
         std::vector<std::string> order;
-        for (const auto& h : hosts_)
+        const std::vector<std::string> visible = shownEntries();
+        for (const auto& h : visible)
             if (key->onHost.count(h)) order.push_back(h);
-        for (const auto& h : hosts_)
+        for (const auto& h : visible)
             if (!key->onHost.count(h)) order.push_back(h);
         for (const auto& host : order) {
             const auto& result = results_[host];
@@ -367,10 +429,14 @@ void KeysDialog::showDetail() {
     detail_->Thaw();
     FindWindow(wxID_COPY)->Enable(key != nullptr);
     FindWindow(wxID_REMOVE)->Enable(key != nullptr);
-    std::size_t readable = 0;
-    for (const auto& [host, result] : results_)
-        if (result && result->error.empty()) ++readable;
-    spreadButton_->Enable(key != nullptr && key->onHost.size() < readable);
+    std::size_t readable = 0, on = 0;
+    for (const auto& e : shownEntries()) {
+        const auto& r = results_.at(e);
+        if (!r || !r->error.empty()) continue;
+        ++readable;
+        if (key && key->onHost.count(e)) ++on;
+    }
+    spreadButton_->Enable(key != nullptr && on < readable);
 }
 
 void KeysDialog::updateStatus() {
@@ -413,15 +479,13 @@ void KeysDialog::removeSelectedKey() {
     const KeyRow* key = selectedKey();
     if (!key) return;
 
-    // Candidates: hosts that have the key (just the filtered host, if any).
-    const int f = filter_->GetSelection();
-    const std::string onlyHost = f > 0 ? hosts_[static_cast<std::size_t>(f - 1)] : std::string();
+    // Candidates: the entries the filters let through that have the key.
     std::vector<CommentOut> edits;
     wxArrayString labels;
     wxString skipped;
-    for (const auto& host : hosts_) {
+    for (const auto& host : shownEntries()) {
         const auto on = key->onHost.find(host);
-        if (on == key->onHost.end() || (!onlyHost.empty() && host != onlyHost)) continue;
+        if (on == key->onHost.end()) continue;
         const auto& result = results_[host];
         if (!result || !result->error.empty()) continue;
         if (!result->utf8) {
@@ -449,7 +513,7 @@ void KeysDialog::removeSelectedKey() {
         return;
     }
 
-    wxString message = "Comment out this key in authorized_keys on the checked hosts?\n\n" +
+    wxString message = "Comment out this key in authorized_keys on the checked " + noun(2) + "?\n\n" +
                        keyKind(key->type, key->bits) + "  " + u(key->fingerprint) + "\n" +
                        u(key->commonComment()) +
                        wxString::FromUTF8("\n\nThe lines stay in the file, prefixed with "
@@ -686,8 +750,10 @@ private:
 }  // namespace
 
 void KeysDialog::addKeys(const wxString& text) {
+    // Offered: the entries the Host and Account filters let through.
+    const std::vector<std::string> visible = shownEntries();
     std::vector<AddKeyDialog::Host> hosts;
-    for (const auto& name : hosts_) {
+    for (const auto& name : visible) {
         AddKeyDialog::Host h;
         h.name = name;
         const auto& result = results_[name];
@@ -701,12 +767,14 @@ void KeysDialog::addKeys(const wxString& text) {
 
     // How many of the readable hosts have each key, for the drop-down labels.
     std::size_t readable = 0;
-    for (const auto& [name, result] : results_)
-        if (result && result->error.empty()) ++readable;
+    for (const auto& name : visible)
+        if (const auto& r = results_.at(name); r && r->error.empty()) ++readable;
     auto coverage = [&](const std::string& identity) {
+        std::size_t n = 0;
         for (const auto& row : rows_)
-            if (row.identity == identity) return row.onHost.size();
-        return std::size_t{0};
+            if (row.identity == identity)
+                for (const auto& name : visible) n += row.onHost.count(name);
+        return n;
     };
     auto onHosts = [&](std::size_t n) {
         if (n == 0) return "on none of the " + noun(2);
@@ -723,11 +791,12 @@ void KeysDialog::addKeys(const wxString& text) {
                                keyLine(key)});
     }
     for (const auto& row : rows_) {  // most widespread first
-        if (row.onHost.size() >= readable || !offered.insert(row.identity).second) continue;
+        const std::size_t n = coverage(row.identity);
+        if (n == 0 || n >= readable || !offered.insert(row.identity).second) continue;
         const AuthorizedKey& k = row.onHost.begin()->second.front();
         std::string line = k.type + " " + k.blob;  // options are host-specific: left out
         if (const std::string c = row.commonComment(); !c.empty()) line += " " + c;
-        suggestions.push_back({onHosts(row.onHost.size()) + wxString::FromUTF8("  ·  ") +
+        suggestions.push_back({onHosts(n) + wxString::FromUTF8("  ·  ") +
                                    keyKind(row.type, row.bits) + "  " + u(row.commonComment()) + "  " +
                                    u(row.fingerprint.substr(0, 19)) + wxString::FromUTF8("…"),
                                line});

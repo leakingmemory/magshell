@@ -1387,6 +1387,8 @@ void MainFrame::readKeys(std::uint64_t dialogId, const std::vector<std::string>*
                     if (file != "authorized_keys" || used.count(acc.entry)) acc.entry += " (" + file + ")";
                     while (used.count(acc.entry)) acc.entry += "'";
                     used.insert(acc.entry);
+                    acc.result.user = acc.target.user;  // also when the file can't be read
+                    acc.result.path = acc.target.path;
                     if (a.contains("error")) acc.result.error = a.value("error", "");
                     else parse(a, acc.result);
                     accounts.push_back(std::move(acc));
