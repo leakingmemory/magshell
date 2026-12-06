@@ -29,7 +29,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp)
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -78,6 +78,13 @@ if(BUILD_TESTING)
     add_executable(inventory_editor_test tests/inventory_editor_test.cpp)
     target_link_libraries(inventory_editor_test PRIVATE magshell_core)
     add_test(NAME inventory_editor_test COMMAND inventory_editor_test)
+
+    add_executable(ssh_agent_test tests/ssh_agent_test.cpp)
+    target_link_libraries(ssh_agent_test PRIVATE magshell_core)
+    # Stands in for ssh-agent in ssh_agent_test.
+    add_executable(fake_ssh_agent tests/fake_ssh_agent.cpp)
+    add_dependencies(ssh_agent_test fake_ssh_agent)
+    add_test(NAME ssh_agent_test COMMAND ssh_agent_test)
 
     add_executable(authorized_keys_test tests/authorized_keys_test.cpp)
     target_link_libraries(authorized_keys_test PRIVATE magshell_core)

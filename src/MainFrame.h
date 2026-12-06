@@ -24,6 +24,8 @@ class wxAuiNotebookEvent;
 class wxImageList;
 class wxListView;
 class wxSimplebook;
+class wxProcess;
+class wxProcessEvent;
 
 namespace magshell {
 
@@ -33,6 +35,8 @@ class MainFrame : public wxFrame {
 public:
     explicit MainFrame(std::filesystem::path inventoryPath);
     ~MainFrame() override;
+
+    void appendLog(const std::string& host, const wxString& text);
 
 private:
     void loadInventory();
@@ -96,7 +100,16 @@ private:
     void focusCurrentTerminal();
     Connection* connectedConnection(const std::string& host);
     bool handleShortcut(const wxKeyEvent& event);
-    void appendLog(const std::string& host, const wxString& text);
+
+    // ssh-add, with magshell itself as the passphrase prompt; logs the outcome.
+    void runSshAdd(const std::vector<std::string>& args, const wxString& what);
+    void onSshAddEnded(wxProcessEvent& event);
+    struct SshAddRun {
+        wxProcess* process = nullptr;
+        wxString what;
+        bool list = false;
+    };
+    std::map<long, SshAddRun> sshAdds_;  // by pid
 
     void onOpen(wxCommandEvent&);
     void onReload(wxCommandEvent&);

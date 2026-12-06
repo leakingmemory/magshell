@@ -13,6 +13,10 @@
 #include <wx/listctrl.h>
 #include <wx/log.h>
 #include <wx/menu.h>
+#include <wx/process.h>
+#include <wx/sstream.h>
+#include <wx/stdpaths.h>
+#include <wx/utils.h>
 #include <wx/msgdlg.h>
 #include <wx/simplebook.h>
 #include <wx/sizer.h>
@@ -22,6 +26,7 @@
 #include <wx/textdlg.h>
 
 #include "AppIcon.h"
+#include "SshAgent.h"
 #include "InventoryDialogs.h"
 #include "KeysDialog.h"
 #include "SshAudit.h"
@@ -51,6 +56,9 @@ enum {
     ID_AddGroup,
     ID_AddHost,
     ID_SaveInventory,
+    ID_AgentAddKeys,
+    ID_AgentAddFile,
+    ID_AgentList,
 };
 
 // The application icon at the sizes window managers ask for.
@@ -164,6 +172,11 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     keysMenu->Append(ID_AddKey, "&Add Key...",
                      "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
     keysMenu->AppendSeparator();
+    keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent",
+                     "Load your default keys (~/.ssh/id_*) into ssh-agent, asking for passphrases");
+    keysMenu->Append(ID_AgentAddFile, "Add Key &File to Agent...", "Load a private key file into ssh-agent");
+    keysMenu->Append(ID_AgentList, "List Keys in Agen&t", "Show the keys ssh-agent holds in the log");
+    keysMenu->AppendSeparator();
     keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
                      "Check that the selected connected hosts use a post-quantum key exchange and "
                      "offer no ciphers or MACs with known flaws");
@@ -219,6 +232,14 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     Bind(wxEVT_MENU, &MainFrame::onOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({}, "default keys"); }, ID_AgentAddKeys);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+        wxFileDialog dlg(this, "Add a private key to ssh-agent", wxGetHomeDir() + "/.ssh", "",
+                         "All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (dlg.ShowModal() == wxID_OK) runSshAdd({dlg.GetPath().utf8_string()}, dlg.GetFilename());
+    }, ID_AgentAddFile);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-l"}, "list"); }, ID_AgentList);
+    Bind(wxEVT_END_PROCESS, &MainFrame::onSshAddEnded, this);
     Bind(wxEVT_MENU, &MainFrame::onAddGroup, this, ID_AddGroup);
     Bind(wxEVT_MENU, &MainFrame::onAddHost, this, ID_AddHost);
     Bind(wxEVT_MENU, &MainFrame::onSaveInventory, this, ID_SaveInventory);
@@ -256,6 +277,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 }
 
 MainFrame::~MainFrame() {
+    // ssh-add runs still going (waiting on a passphrase) clean up after themselves.
+    for (auto& [pid, run] : sshAdds_) run.process->Detach();
+    sshAdds_.clear();
     // Terminates every ssh process and joins its reader thread; their last
     // callbacks are queued on this (still alive) frame and dropped with it.
     connections_.clear();
@@ -1024,6 +1048,73 @@ void MainFrame::runAudit(std::uint64_t dialogId) {
             deliver(host, std::move(r));
         }
     }
+}
+
+// ---------------------------------------------------------------- ssh-agent
+
+void MainFrame::runSshAdd(const std::vector<std::string>& args, const wxString& what) {
+    // ssh-add has no terminal here, so passphrases go through SSH_ASKPASS:
+    // magshell itself, started in its askpass mode.
+    wxExecuteEnv env;
+    wxGetEnvMap(&env.env);
+    env.env["SSH_ASKPASS"] = wxStandardPaths::Get().GetExecutablePath();
+    env.env["SSH_ASKPASS_REQUIRE"] = "force";
+    env.env["MAGSHELL_ASKPASS"] = "1";
+    env.cwd = wxGetHomeDir();
+
+    std::vector<wxString> argv{"ssh-add"};
+    for (const auto& a : args) argv.push_back(wxString::FromUTF8(a));
+    std::vector<const wchar_t*> cargv;
+    for (const auto& a : argv) cargv.push_back(a.wc_str());
+    cargv.push_back(nullptr);
+
+    auto* process = new wxProcess(this);
+    process->Redirect();
+    const bool list = !args.empty() && args.front() == "-l";
+    const long pid = wxExecute(cargv.data(), wxEXEC_ASYNC, process, &env);
+    if (pid <= 0) {
+        delete process;
+        appendLog("ssh-agent", "could not run ssh-add");
+        return;
+    }
+    process->CloseOutput();  // no stdin: ssh-add must use the askpass
+    sshAdds_[pid] = {process, what, list};
+    if (!list) appendLog("ssh-agent", "adding " + what + "...");
+}
+
+void MainFrame::onSshAddEnded(wxProcessEvent& event) {
+    const auto it = sshAdds_.find(event.GetPid());
+    if (it == sshAdds_.end()) {
+        event.Skip();
+        return;
+    }
+    const SshAddRun run = it->second;
+    sshAdds_.erase(it);
+    wxProcess* process = run.process;  // handled here, so ours to delete
+
+    wxString output;
+    for (wxInputStream* in : {process->GetInputStream(), process->GetErrorStream()}) {
+        if (!in) continue;
+        wxStringOutputStream out;
+        in->Read(out);
+        output += out.GetString();
+    }
+    delete process;
+    output.Trim();
+
+    const int status = event.GetExitCode();
+    if (run.list) {
+        // ssh-add -l: 0 keys listed, 1 no keys, 2 no agent
+        if (status == 1) appendLog("ssh-agent", "the agent holds no keys");
+        else if (!output.empty()) appendLog("ssh-agent", output);
+        return;
+    }
+    if (!output.empty()) appendLog("ssh-agent", output);
+    if (status != 0 && output.empty())
+        appendLog("ssh-agent", wxString::Format("ssh-add failed for %s (status %d)", run.what, status));
+    const char* sock = std::getenv("SSH_AUTH_SOCK");
+    if (const AgentStatus st = probeAgent(sock ? sock : ""); st.reachable)
+        appendLog("ssh-agent", wxString::Format("the agent now holds %d %s", st.keys, st.keys == 1 ? "key" : "keys"));
 }
 
 void MainFrame::onListKeys(wxCommandEvent&) { openKeysDialog(false); }
