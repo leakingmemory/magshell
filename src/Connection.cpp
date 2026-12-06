@@ -48,8 +48,10 @@ bool isSafeWord(const std::string& s) {
 bool isPasswordPrompt(const std::string& pending) {
     std::size_t end = pending.size();
     while (end > 0 && (pending[end - 1] == ' ' || pending[end - 1] == '\t')) --end;
-    static const std::string tail = "assword:";
-    return end >= tail.size() && pending.compare(end - tail.size(), tail.size(), tail) == 0;
+    if (end == 0 || end > 200 || pending[end - 1] != ':') return false;
+    std::string lower = pending.substr(0, end);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return lower.find("password") != std::string::npos;
 }
 
 bool isSafeInterpreter(const std::string& s) {
@@ -121,6 +123,23 @@ std::string base64Decode(const std::string& in) {
 }
 
 
+// Something else PAM asks for while becoming another user ("Verification
+// code:", "Token:", "PIN for ...?"): an unterminated line ending in ':' or '?'.
+bool isOtherPrompt(const std::string& pending) {
+    std::size_t end = pending.size();
+    while (end > 0 && (pending[end - 1] == ' ' || pending[end - 1] == '\t')) --end;
+    if (end == 0 || end > 200) return false;
+    const char last = pending[end - 1];
+    return last == ':' || last == '?';
+}
+
+std::string trimmedPrompt(const std::string& pending) {
+    std::string p = pending;
+    while (!p.empty() && (p.back() == ' ' || p.back() == '\t' || p.back() == '\r')) p.pop_back();
+    const auto start = p.find_first_not_of(" \t\r\n");
+    return start == std::string::npos ? std::string() : p.substr(start);
+}
+
 }  // namespace
 
 const char* toString(ConnectionState state) {
@@ -169,8 +188,11 @@ std::string bootstrapScript(const std::vector<std::string>& interpreters,
         // sudo (and su -l) drop SSH_CONNECTION, which the agent needs to find
         // the sshd it came in through, so it also goes in as arguments.
         s += "\\\" $SSH_CONNECTION\"; fi; ";
-        // -S: password from stdin (no terminal here); -p: a prompt we recognise.
-        s += "exec sudo -S -p Password: -u " + become.user + " \"$p\" -I -c \"";
+        // -S: password from stdin (no terminal here). No -p: it can replace
+        // every PAM prompt (always so with sudo-rs), turning e.g. a one-time
+        // "Verification code:" into a password prompt. sudo's own prompt
+        // ("[sudo] password for x: ") is recognised as it is.
+        s += "exec sudo -S -u " + become.user + " \"$p\" -I -c \"";
         s += kStage1Elevated;
         s += "\" \"$SSH_CONNECTION\"; ";
     }
@@ -304,6 +326,16 @@ void Connection::setElevation(std::string password) {
     std::lock_guard lock(mutex_);
     elevate_ = true;
     password_ = std::move(password);
+}
+
+void Connection::answerPrompt(std::string answer) {
+    std::lock_guard lock(mutex_);
+    if (promptPending_) promptAnswer_ = std::move(answer);
+}
+
+void Connection::cancelPrompt() {
+    std::lock_guard lock(mutex_);
+    if (promptPending_) promptCancelled_ = true;
 }
 
 void Connection::wipePassword() {
@@ -550,7 +582,9 @@ void Connection::run() {
         elevate = elevate_;
     }
     agentSent = !elevate;
-    const auto started = Clock::now();
+    auto started = Clock::now();
+    auto lastOutput = started;  // a prompt is only taken as one once output pauses
+    bool waitingForAnswer = false, promptAnswered = false;
 
     auto drainLines = [](std::string& buffer, const auto& onLine) {
         std::size_t pos;
@@ -576,7 +610,7 @@ void Connection::run() {
         if (line.empty()) return;
         if (!agentSent && passwordSent && line.find("Sorry") != std::string::npos) {
             std::lock_guard lock(mutex_);
-            failReason_ = "incorrect password (" + line + ")";
+            failReason_ = (promptAnswered ? "incorrect password or code (" : "incorrect password (") + line + ")";
         }
         recentErrors.push_back(line);
         if (recentErrors.size() > 5) recentErrors.pop_front();
@@ -586,6 +620,7 @@ void Connection::run() {
     while (child_->outputOpen()) {
         for (auto& o : child_->read(std::chrono::milliseconds(250))) {
             if (o.data.empty()) continue;  // that stream ended
+            lastOutput = Clock::now();
             if (o.stream == ChildProcess::Stream::Out)
                 outBuf += o.data, drainLines(outBuf, onOut);
             else
@@ -595,13 +630,39 @@ void Connection::run() {
         // sudo prompts on stderr, su (OpenPAM without a terminal) on stdout; either
         // way the prompt has no newline yet.
         for (std::string* pending : {&outBuf, &errBuf}) {
-            if (agentSent || termSent || !isPasswordPrompt(*pending)) continue;
+            if (agentSent || termSent || waitingForAnswer) continue;
+            if (!isPasswordPrompt(*pending)) {
+                // Anything else asked (a one-time code, ...) goes to the user,
+                // once the output has paused so a half-received line isn't taken for it.
+                if (!isOtherPrompt(*pending) || Clock::now() - lastOutput < std::chrono::milliseconds(300)) continue;
+                const std::string prompt = trimmedPrompt(*pending);
+                log(*pending);
+                pending->clear();
+                if (!callbacks_.onPrompt || silent_) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        failReason_ = "the host asked \"" + prompt + "\", which magshell can't answer here";
+                    }
+                    terminateProcess();
+                    termSent = true;
+                    break;
+                }
+                {
+                    std::lock_guard lock(mutex_);
+                    promptPending_ = true;
+                    promptAnswer_.reset();
+                    promptCancelled_ = false;
+                }
+                waitingForAnswer = true;
+                callbacks_.onPrompt(prompt);
+                continue;
+            }
             log(*pending);
             pending->clear();
             std::string password;
             {
                 std::lock_guard lock(mutex_);
-                if (passwordSent) failReason_ = "incorrect password";
+                if (passwordSent) failReason_ = promptAnswered ? "incorrect password or code" : "incorrect password";
                 password = password_;
             }
             if (passwordSent) {  // asked again: the password was rejected
@@ -614,6 +675,28 @@ void Connection::run() {
             std::fill(password.begin(), password.end(), '\0');
         }
 
+        if (waitingForAnswer && !termSent) {
+            std::optional<std::string> answer;
+            bool cancelled = false;
+            {
+                std::lock_guard lock(mutex_);
+                answer.swap(promptAnswer_);
+                cancelled = promptCancelled_;
+                if (answer || cancelled) promptPending_ = false;
+                if (cancelled) failReason_ = "cancelled at the host's prompt";
+            }
+            if (cancelled) {
+                terminateProcess();
+                termSent = true;
+            } else if (answer) {
+                writeAll(*answer + "\n");
+                std::fill(answer->begin(), answer->end(), '\0');
+                waitingForAnswer = false;
+                promptAnswered = true;
+                started = Clock::now();  // the start-up timeout was paused while we waited
+            }
+        }
+
         if (!termSent && keepalive()) {
             terminateProcess();
             termSent = true;
@@ -622,7 +705,7 @@ void Connection::run() {
             bool timedOut = false, graceOver = false;
             {
                 std::lock_guard lock(mutex_);
-                timedOut = state_ == ConnectionState::Connecting &&
+                timedOut = state_ == ConnectionState::Connecting && !waitingForAnswer &&
                            Clock::now() - started > kHelloTimeout;
                 graceOver = disconnectRequested_ && Clock::now() - disconnectAt_ > kDisconnectGrace;
                 if (timedOut) failReason_ = "timed out waiting for the remote agent to start";

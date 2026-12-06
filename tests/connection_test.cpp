@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include <csignal>
 #include <cstdlib>
@@ -73,8 +75,12 @@ static ConnectionCallbacks logToStderr() {
 }
 
 // Connects to the local host through the fake sudo/su; returns the final state.
+// `answer` replies to other prompts (one-time codes): nullopt cancels; unset
+// means no onPrompt callback at all. `prompts` collects what was asked.
 static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& password,
-                                   std::string* detail, json* info = nullptr) {
+                                   std::string* detail, json* info = nullptr,
+                                   std::function<std::optional<std::string>(const std::string&)> answer = {},
+                                   std::vector<std::string>* prompts = nullptr) {
     VarMap vars = {{"ansible_connection", "local"}};
     vars.insert(extraVars.begin(), extraVars.end());
     std::string error;
@@ -85,7 +91,19 @@ static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& p
         *detail = error;
         return ConnectionState::Failed;
     }
-    Connection c(std::move(argv), logToStderr());
+    ConnectionCallbacks cb = logToStderr();
+    Connection* self = nullptr;
+    if (answer)
+        cb.onPrompt = [&](const std::string& prompt) {
+            if (prompts) prompts->push_back(prompt);
+            // Answered from another thread, like the GUI does.
+            std::thread([&, prompt] {
+                if (auto a = answer(prompt)) self->answerPrompt(*a);
+                else self->cancelPrompt();
+            }).detach();
+        };
+    Connection c(std::move(argv), std::move(cb));
+    self = &c;
     c.setElevation(password);
     c.start();
     waitFor(c, ConnectionState::Connected);
@@ -493,6 +511,40 @@ int main(int, char** argv0) {
         }
         // Method chosen on the host: sudo on Linux.
         CHECK(becomeLocal({}, "s3cret", &detail) == ConnectionState::Connected);
+        // One-time codes (PAM google-authenticator and the like) are asked of the user.
+        {
+            setenv("FAKE_OTP", "424242", 1);
+            std::vector<std::string> prompts;
+            auto give = [](std::string code) {
+                return [code](const std::string&) -> std::optional<std::string> { return code; };
+            };
+            CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail, nullptr, give("424242"),
+                              &prompts) == ConnectionState::Connected);
+            CHECK(prompts == std::vector<std::string>{"Verification code:"});
+            // A wrong code: sudo asks for the password again, so it fails as a rejection.
+            CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail, nullptr, give("000000")) ==
+                  ConnectionState::Failed);
+            CHECK(detail.find("incorrect password or code") != std::string::npos);
+            // Cancelled
+            CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail, nullptr,
+                              [](const std::string&) -> std::optional<std::string> { return std::nullopt; }) ==
+                  ConnectionState::Failed);
+            CHECK(detail.find("cancelled") != std::string::npos);
+            // Nobody to ask: fails at once instead of timing out
+            CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail) == ConnectionState::Failed);
+            CHECK(detail.find("Verification code") != std::string::npos);
+            // The code asked before the password
+            setenv("FAKE_OTP_FIRST", "1", 1);
+            prompts.clear();
+            CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "s3cret", &detail, nullptr, give("424242"),
+                              &prompts) == ConnectionState::Connected);
+            CHECK(prompts.size() == 1);
+            unsetenv("FAKE_OTP_FIRST");
+            // su (OpenPAM prompts on stdout)
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, give("424242")) ==
+                  ConnectionState::Connected);
+            unsetenv("FAKE_OTP");
+        }
         // No prompt at all (NOPASSWD): the agent starts right away.
         setenv("FAKE_NOPASSWD", "1", 1);
         CHECK(becomeLocal({{"ansible_become_method", "sudo"}}, "", &detail) ==

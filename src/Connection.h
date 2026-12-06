@@ -38,6 +38,11 @@ struct PtyHandlers {
 struct ConnectionCallbacks {
     std::function<void()> onStateChanged;
     std::function<void(const std::string& line)> onLog;  // ssh stderr and diagnostics
+    // While becoming another user, sudo/su (PAM) asked for something besides
+    // the password, e.g. "Verification code:" for a one-time code. Answer with
+    // Connection::answerPrompt() or cancelPrompt(); until then the start-up
+    // timeout is paused. Without this callback such a prompt fails the connection.
+    std::function<void(const std::string& prompt)> onPrompt;
 };
 
 // One remote agent session: spawns the transport command (normally ssh),
@@ -86,6 +91,9 @@ public:
     // an incorrect password. The password is wiped once it is no longer needed.
     // Call before start().
     void setElevation(std::string password);
+    // Answers (or refuses) the prompt reported through onPrompt. Thread-safe.
+    void answerPrompt(std::string answer);
+    void cancelPrompt();
 
     // Variables added to (or replacing) ours in the transport's environment,
     // e.g. SSH_ASKPASS for security-key PIN prompts. Call before start().
@@ -127,6 +135,9 @@ private:
     bool pingOutstanding_ = false;
     std::optional<std::chrono::milliseconds> latency_;
     std::map<std::string, std::string> extraEnv_;
+    bool promptPending_ = false;               // onPrompt was called, no answer yet
+    std::optional<std::string> promptAnswer_;  // set by answerPrompt, taken by run()
+    bool promptCancelled_ = false;
     bool elevate_ = false;
     std::string password_;
 

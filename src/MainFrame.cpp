@@ -631,6 +631,15 @@ void MainFrame::connectHost(const std::string& host, const std::string* password
         CallAfter([this, host, line] { appendLog(host, wxString::FromUTF8(line)); });
     };
 
+    // sudo/su may ask for more than the password, e.g. a one-time code.
+    auto asking = std::make_shared<Connection*>(nullptr);
+    cb.onPrompt = [this, host, asking](const std::string& prompt) {
+        CallAfter([this, host, asking, prompt] {
+            prompts_.push_back({host, prompt, asking});
+            showNextPrompt();
+        });
+    };
+
     loggedState_.erase(host);
     auto& slot = connections_[host];
     const bool viaSsh = !sshConfigQueryCommand(argv).empty();
@@ -638,6 +647,7 @@ void MainFrame::connectHost(const std::string& host, const std::string* password
     // ssh has no terminal: security-key PINs and "touch your key" notices go
     // through magshell. Not for local connections, whose shells would inherit it.
     if (viaSsh) slot->setEnvironment(askpassEnvironment());
+    *asking = slot.get();
     if (password) {
         elevated_.insert(host);
         slot->setElevation(*password);
@@ -656,6 +666,43 @@ void MainFrame::endTerminals(const std::string& host, const std::string& why) {
 
 void MainFrame::disconnectHost(const std::string& host) {
     if (const auto it = connections_.find(host); it != connections_.end()) it->second->disconnect();
+}
+
+void MainFrame::showNextPrompt() {
+    if (promptShowing_) return;
+    while (!prompts_.empty()) {
+        HostPrompt p = std::move(prompts_.front());
+        prompts_.pop_front();
+        // Only if the connection that asked is still the host's, and still waiting.
+        const auto it = connections_.find(p.host);
+        if (it == connections_.end() || it->second.get() != *p.connection ||
+            it->second->state() != ConnectionState::Connecting)
+            continue;
+        Connection* conn = it->second.get();
+        promptShowing_ = true;
+        const wxString host = wxString::FromUTF8(p.host);
+        const wxString prompt = wxString::FromUTF8(p.prompt);
+        const wxString message = host + " asks, while becoming superuser:\n\n" + prompt;
+        const wxString lower = prompt.Lower();
+        // Codes are shown as typed; anything that looks secret is masked.
+        const bool secret = lower.Contains("password") || lower.Contains("passphrase") || lower.Contains("pin");
+        std::optional<std::string> answer;
+        if (secret) {
+            wxPasswordEntryDialog dlg(this, message, "magshell: " + host);
+            if (dlg.ShowModal() == wxID_OK) answer = dlg.GetValue().utf8_string();
+        } else {
+            wxTextEntryDialog dlg(this, message, "magshell: " + host);
+            if (dlg.ShowModal() == wxID_OK) answer = dlg.GetValue().Trim(true).Trim(false).utf8_string();
+        }
+        promptShowing_ = false;
+        // The connection may have gone away while the dialog was open.
+        const auto again = connections_.find(p.host);
+        if (again != connections_.end() && again->second.get() == conn) {
+            if (answer) conn->answerPrompt(*answer);
+            else conn->cancelPrompt();
+        }
+        if (answer) std::fill(answer->begin(), answer->end(), '\0');
+    }
 }
 
 void MainFrame::onConnectionStateChanged(const std::string& host) {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -73,6 +74,16 @@ private:
     void disconnectHost(const std::string& host);
     void runCommand(const std::vector<std::string>& hosts);
     void onConnectionStateChanged(const std::string& host);
+    // Questions a host asks while becoming superuser (one-time codes, ...),
+    // shown one at a time; answers go to the connection that asked.
+    struct HostPrompt {
+        std::string host;
+        std::string prompt;
+        std::shared_ptr<Connection*> connection;  // the one that asked
+    };
+    std::deque<HostPrompt> prompts_;
+    bool promptShowing_ = false;
+    void showNextPrompt();
 
     // One terminal running the command (or a login shell) on one host.
     struct TerminalTab {
