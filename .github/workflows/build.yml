@@ -52,16 +52,23 @@ jobs:
         run: cmake --build build
       - name: Package with DLLs
         run: |
+          set -euo pipefail
           mkdir -p dist/magshell
           cp build/magshell.exe build/magshell-keys.exe dist/magshell/
-          # Every DLL from the MSYS2 prefix the programs need (recursively).
-          for exe in dist/magshell/*.exe; do
-            ntldd -R "$exe" | grep -i ucrt64 | sed -E 's/.*=> (.*\.dll).*/\1/' | while read -r dll; do
-              cp -n "$(cygpath -u "$dll")" dist/magshell/
-            done
-          done
+          # Every DLL from the MSYS2 prefix the programs need, recursively
+          # (system DLLs from C:\Windows are left out).
+          prefix="$(cygpath -m /ucrt64)"
+          for exe in build/magshell.exe build/magshell-keys.exe; do
+            ntldd -R "$exe" || true
+          done | tr '\\' '/' | grep -i "$prefix" | sed -E 's/.*=> (.*\.dll).*/\1/I' | sort -u > dlls.txt || true
+          cat dlls.txt
+          while read -r dll; do
+            target="dist/magshell/$(basename "$dll")"
+            [ -e "$target" ] || cp "$(cygpath -u "$dll")" "$target"
+          done < dlls.txt
           ls -l dist/magshell
-          (cd dist && zip -r magshell-windows-x86_64.zip magshell)
+          test "$(wc -l < dlls.txt)" -gt 0
+          (cd dist && zip -qr magshell-windows-x86_64.zip magshell)
       - uses: actions/upload-artifact@v4
         with:
           name: magshell-windows-x86_64
