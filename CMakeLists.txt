@@ -30,7 +30,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp)
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)

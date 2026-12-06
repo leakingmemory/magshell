@@ -539,7 +539,10 @@ void MainFrame::updateStatusText() {
     const wxString dot = wxString::FromUTF8("  ·  ");
     if (connected) text += dot + wxString::Format("%zu connected", connected);
     if (failed) text += dot + wxString::Format("%zu failed", failed);
-    if (agent_) text += dot + (agent_->usingPrivate() ? "private agent" : agent_->hasSessionAgent() ? "session agent" : "no agent");
+    if (agent_) {
+        text += dot + (agent_->usingPrivate() ? "private agent" : agent_->hasSessionAgent() ? "session agent" : "no agent");
+        if (agent_->serializingSigning()) text += ", one signature at a time";
+    }
     SetStatusText(text);
 }
 

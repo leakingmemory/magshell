@@ -1,11 +1,18 @@
 // Stand-in for `ssh-agent -D -a SOCKET` in ssh_agent_test. Holds
 // FAKE_AGENT_KEYS (default 0) made-up ed25519 identities (plus FAKE_AGENT_HEX
-// ones), lists them for
+// ones), serves connections concurrently, answers SSH2_AGENTC_SIGN_REQUEST
+// after FAKE_AGENT_SIGN_MS with a "signature" naming how many signing
+// requests were in progress at once, lists identities for
 // SSH_AGENTC_REQUEST_IDENTITIES, keeps the public part of identities added
 // with SSH_AGENTC_ADD_IDENTITY, and removes its socket on SIGTERM.
+#include <atomic>
+#include <chrono>
 #include <csignal>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <sys/socket.h>
@@ -46,11 +53,55 @@ static bool take(const std::string& d, std::size_t& pos, std::string& out) {
     return true;
 }
 
+static std::mutex g_mutex;
+static std::vector<std::pair<std::string, std::string>> g_ids;  // blob, comment
+static std::atomic<int> g_signing{0};
+static int g_signMs = 0;
+
+static void serve(int c) {
+    char header[4];
+    while (readAll(c, header, 4)) {
+        const std::uint32_t len = (std::uint32_t(std::uint8_t(header[0])) << 24) |
+                                  (std::uint32_t(std::uint8_t(header[1])) << 16) |
+                                  (std::uint32_t(std::uint8_t(header[2])) << 8) | std::uint8_t(header[3]);
+        std::string msg(len, '\0');
+        if (len == 0 || !readAll(c, msg.data(), len)) break;
+        std::string reply;
+        if (msg[0] == 11) {  // REQUEST_IDENTITIES
+            std::lock_guard lock(g_mutex);
+            reply = std::string(1, char(12)) + u32(static_cast<std::uint32_t>(g_ids.size()));
+            for (const auto& [blob, comment] : g_ids) reply += wire(blob) + wire(comment);
+        } else if (msg[0] == 13) {  // SIGN_REQUEST
+            const int now = ++g_signing;
+            std::this_thread::sleep_for(std::chrono::milliseconds(g_signMs));
+            const int peak = std::max(now, g_signing.load());
+            --g_signing;
+            reply = std::string(1, char(14)) + wire("concurrent=" + std::to_string(peak));
+        } else if (msg[0] == 17 || msg[0] == 25) {  // ADD_IDENTITY: type, then key fields
+            std::size_t pos = 1;
+            std::string type, pub, priv, comment;
+            std::lock_guard lock(g_mutex);
+            if (take(msg, pos, type) && type == "ssh-ed25519" && take(msg, pos, pub) && take(msg, pos, priv) &&
+                take(msg, pos, comment))
+                g_ids.emplace_back(wire(type) + wire(pub), comment);
+            else
+                g_ids.emplace_back(wire(type), "unparsed");
+            reply = std::string(1, char(6));  // SUCCESS
+        } else {
+            reply = std::string(1, char(5));  // FAILURE
+        }
+        const std::string out = u32(static_cast<std::uint32_t>(reply.size())) + reply;
+        if (write(c, out.data(), out.size()) < 0) break;
+    }
+    close(c);
+}
+
 int main(int argc, char** argv) {
     if (argc != 4 || std::strcmp(argv[1], "-D") || std::strcmp(argv[2], "-a")) return 2;
     g_socket = argv[3];
     std::signal(SIGTERM, onTerm);
-    std::vector<std::pair<std::string, std::string>> ids;  // blob, comment
+    auto& ids = g_ids;
+    if (const char* ms = std::getenv("FAKE_AGENT_SIGN_MS")) g_signMs = std::atoi(ms);
     const int initial = std::getenv("FAKE_AGENT_KEYS") ? std::atoi(std::getenv("FAKE_AGENT_KEYS")) : 0;
     for (int i = 0; i < initial; ++i)
         ids.emplace_back(wire("ssh-ed25519") + wire(std::string(32, char('A' + i))), "fake" + std::to_string(i));
@@ -83,33 +134,6 @@ int main(int argc, char** argv) {
     if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 8) != 0) return 1;
     for (;;) {
         const int c = accept(fd, nullptr, nullptr);
-        if (c < 0) continue;
-        char header[4];
-        while (readAll(c, header, 4)) {
-            const std::uint32_t len = (std::uint32_t(std::uint8_t(header[0])) << 24) |
-                                      (std::uint32_t(std::uint8_t(header[1])) << 16) |
-                                      (std::uint32_t(std::uint8_t(header[2])) << 8) | std::uint8_t(header[3]);
-            std::string msg(len, '\0');
-            if (len == 0 || !readAll(c, msg.data(), len)) break;
-            std::string reply;
-            if (msg[0] == 11) {  // REQUEST_IDENTITIES
-                reply = std::string(1, char(12)) + u32(static_cast<std::uint32_t>(ids.size()));
-                for (const auto& [blob, comment] : ids) reply += wire(blob) + wire(comment);
-            } else if (msg[0] == 17 || msg[0] == 25) {  // ADD_IDENTITY: type, then key fields
-                std::size_t pos = 1;
-                std::string type, pub, priv, comment;
-                if (take(msg, pos, type) && type == "ssh-ed25519" && take(msg, pos, pub) && take(msg, pos, priv) &&
-                    take(msg, pos, comment))
-                    ids.emplace_back(wire(type) + wire(pub), comment);
-                else
-                    ids.emplace_back(wire(type), "unparsed");
-                reply = std::string(1, char(6));  // SUCCESS
-            } else {
-                reply = std::string(1, char(5));  // FAILURE
-            }
-            const std::string out = u32(static_cast<std::uint32_t>(reply.size())) + reply;
-            if (write(c, out.data(), out.size()) < 0) break;
-        }
-        close(c);
+        if (c >= 0) std::thread(serve, c).detach();
     }
 }

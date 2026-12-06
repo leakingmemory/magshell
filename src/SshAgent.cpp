@@ -338,36 +338,53 @@ namespace magshell {
 
 AgentSession::AgentSession(std::string program) : program_(std::move(program)) {}
 
-std::string AgentSession::socketPath() const {
-    const char* sock = std::getenv("SSH_AUTH_SOCK");
-    return sock ? sock : "";
-}
-
-void AgentSession::useOwn() {
-    setenv("SSH_AUTH_SOCK", own_->socketPath().c_str(), 1);
-    setenv("SSH_AGENT_PID", std::to_string(own_->pid()).c_str(), 1);
+// Makes `upstream` the agent in use: directly through SSH_AUTH_SOCK, or
+// behind the proxy (which then stays what SSH_AUTH_SOCK names).
+void AgentSession::use(const std::string& upstream) {
+    upstream_ = upstream;
+    if (proxy_ && proxy_->running()) {
+        proxy_->setUpstream(upstream);
+        setenv("SSH_AUTH_SOCK", proxy_->socketPath().c_str(), 1);
+    } else {
+        setenv("SSH_AUTH_SOCK", upstream.c_str(), 1);
+    }
 }
 
 std::string AgentSession::ensure() {
-    const std::string sock = socketPath();
+    const char* env = std::getenv("SSH_AUTH_SOCK");
+    const std::string sock = env ? env : "";
     const AgentStatus st = probeAgent(sock);
+    std::string note;
     if (st.reachable) {
         sessionSock_ = sock;
+        upstream_ = sock;
         if (const char* pid = std::getenv("SSH_AGENT_PID")) sessionPid_ = pid;
-        return "using the session's agent (" + std::to_string(st.keys) + (st.keys == 1 ? " key)" : " keys)");
+        note = "using the session's agent (" + std::to_string(st.keys) + (st.keys == 1 ? " key)" : " keys)");
+    } else {
+        std::string error;
+        if (!startPrivate(&error)) return "no agent is running (" + st.error + ") and starting one failed: " + error;
+        note = "no agent was running (" + st.error + ")\n" +
+               "started one for as long as magshell runs; add keys with Keys > Add Keys to Agent";
     }
-    std::string error;
-    if (!startPrivate(&error))
-        return "no agent is running (" + st.error + ") and starting one failed: " + error;
-    return "no agent was running (" + st.error + ")\n" +
-           "started one for as long as magshell runs; add keys with Keys > Add Keys to Agent";
+    if (serialize_) {
+        auto proxy = std::make_unique<AgentProxy>();
+        if (proxy->start(agentBaseDir(), upstream_, &proxyError_)) {
+            proxy_ = std::move(proxy);
+            use(upstream_);
+            note += "\nsigning requests go to the agent one at a time (for hardware keys)";
+        } else {
+            note += "\ncould not start the signing queue, so signing requests aren't serialized: " + proxyError_;
+        }
+    }
+    return note;
 }
 
 bool AgentSession::startPrivate(std::string* error) {
     auto agent = std::make_unique<SshAgentProcess>();
     if (!agent->start(program_, agentBaseDir(), error, std::chrono::seconds(5), agentEnv_)) return false;
+    use(agent->socketPath());
+    setenv("SSH_AGENT_PID", std::to_string(agent->pid()).c_str(), 1);
     own_ = std::move(agent);  // replaces (and stops) an earlier private agent
-    useOwn();
     return true;
 }
 
@@ -376,7 +393,7 @@ bool AgentSession::returnToSession(std::string* error) {
         if (error) *error = "there was no agent when magshell started";
         return false;
     }
-    setenv("SSH_AUTH_SOCK", sessionSock_.c_str(), 1);
+    use(sessionSock_);
     if (sessionPid_) setenv("SSH_AGENT_PID", sessionPid_->c_str(), 1);
     else unsetenv("SSH_AGENT_PID");
     own_.reset();

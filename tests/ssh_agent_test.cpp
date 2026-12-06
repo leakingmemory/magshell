@@ -1,4 +1,5 @@
 // Probing an ssh agent, and starting and stopping our own (with a fake ssh-agent).
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -16,6 +18,7 @@
 #include <unistd.h>
 
 #include "AuthorizedKeys.h"
+#include "AgentProxy.h"
 #include "SshAgent.h"
 
 using namespace magshell;
@@ -51,6 +54,58 @@ static const char* kEncrypted =
     "-----END OPENSSH PRIVATE KEY-----\n";
 static const char* kEncryptedPub =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDacUhONBII6cE4L+mtANx3NnnCUh0Vmny7rDXkCszik";
+
+// Sends one signing request on a new connection to `sock`; returns the
+// fake agent's answer ("concurrent=N"), or "" on failure.
+static std::string signOnce(const std::string& sock) {
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, sock.c_str(), sizeof addr.sun_path - 1);
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+        close(fd);
+        return "";
+    }
+    auto w = [](const std::string& x) {
+        const auto n = static_cast<std::uint32_t>(x.size());
+        return std::string{char(n >> 24), char((n >> 16) & 0xff), char((n >> 8) & 0xff), char(n & 0xff)} + x;
+    };
+    const std::string body = std::string(1, char(13)) + w("key") + w("data") + std::string(4, '\0');
+    const std::string msg = w(body);
+    std::string reply;
+    if (send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(msg.size())) {
+        char buf[512];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof buf)) > 0) {
+            reply.append(buf, static_cast<std::size_t>(n));
+            if (reply.size() >= 4) {
+                const std::uint32_t len = (std::uint32_t(std::uint8_t(reply[0])) << 24) |
+                                          (std::uint32_t(std::uint8_t(reply[1])) << 16) |
+                                          (std::uint32_t(std::uint8_t(reply[2])) << 8) | std::uint8_t(reply[3]);
+                if (reply.size() >= 4 + len) break;
+            }
+        }
+    }
+    close(fd);
+    if (reply.size() < 9 || reply[4] != char(14)) return "";
+    return reply.substr(9);
+}
+
+// Runs `n` signing requests at once against `sock`; returns the highest
+// concurrency the agent saw, or -1 if any failed.
+static int concurrentSigns(const std::string& sock, int n) {
+    std::vector<std::string> answers(static_cast<std::size_t>(n));
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n; ++i)
+        threads.emplace_back([&, i] { answers[static_cast<std::size_t>(i)] = signOnce(sock); });
+    for (auto& t : threads) t.join();
+    int peak = 0;
+    for (const auto& a : answers) {
+        if (a.rfind("concurrent=", 0) != 0) return -1;
+        peak = std::max(peak, std::stoi(a.substr(11)));
+    }
+    return peak;
+}
 
 int main(int, char** argv0) {
     // Private key files, without their passphrases
@@ -209,6 +264,90 @@ int main(int, char** argv0) {
 #endif
     }
 
+    // The signing queue: one signature at a time through the proxy
+    {
+        setenv("FAKE_AGENT_SIGN_MS", "150", 1);
+        setenv("FAKE_AGENT_KEYS", "2", 1);
+        SshAgentProcess agent;
+        CHECK(agent.start(fake, base.string(), nullptr));
+        unsetenv("FAKE_AGENT_KEYS");
+        unsetenv("FAKE_AGENT_SIGN_MS");
+
+        // Without the proxy the agent is asked to sign concurrently...
+        CHECK(concurrentSigns(agent.socketPath(), 4) > 1);
+
+        AgentProxy proxy;
+        std::string error;
+        CHECK(proxy.start(base.string(), agent.socketPath(), &error));
+        const std::string sock = proxy.socketPath();
+        struct stat st {};
+        CHECK(stat(fs::path(sock).parent_path().c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+
+        // ...through it, never.
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(concurrentSigns(sock, 4) == 1);
+        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(4 * 150 - 20));
+
+        // Everything else passes through, and isn't held up by a signature in progress.
+        const auto direct = listAgentIdentities(agent.socketPath());
+        const auto proxied = listAgentIdentities(sock);
+        CHECK(direct && proxied && direct->size() == 2 && proxied->size() == 2);
+        CHECK(direct && proxied && (*direct)[1].blob == (*proxied)[1].blob && (*proxied)[1].comment == "fake1");
+        std::thread slow([&] { signOnce(sock); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const auto t1 = std::chrono::steady_clock::now();
+        CHECK(probeAgent(sock).keys == 2);
+        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(100));
+        slow.join();
+
+        // New connections follow a change of upstream
+        SshAgentProcess second;
+        setenv("FAKE_AGENT_KEYS", "5", 1);
+        CHECK(second.start(fake, base.string(), nullptr));
+        unsetenv("FAKE_AGENT_KEYS");
+        proxy.setUpstream(second.socketPath());
+        CHECK(probeAgent(sock).keys == 5);
+
+        // No agent behind it: requests are refused, not hung
+        proxy.setUpstream((base / "gone.sock").string());
+        CHECK(!probeAgent(sock).reachable);
+        CHECK(signOnce(sock).empty());
+
+        // Stopping with a client connected (and a signature in progress) doesn't hang
+        proxy.setUpstream(agent.socketPath());
+        std::thread pending([&] { signOnce(sock); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        proxy.stop();
+        pending.join();
+        CHECK(!fs::exists(sock) && !fs::exists(fs::path(sock).parent_path()));
+        CHECK(!probeAgent(sock).reachable);
+    }
+    // AgentSession with the signing queue in front
+    {
+        SshAgentProcess session;
+        setenv("FAKE_AGENT_KEYS", "2", 1);
+        CHECK(session.start(fake, base.string(), nullptr));
+        unsetenv("FAKE_AGENT_KEYS");
+        setenv("TMPDIR", base.c_str(), 1);
+        unsetenv("XDG_RUNTIME_DIR");
+        setenv("SSH_AUTH_SOCK", session.socketPath().c_str(), 1);
+
+        AgentSession s(fake);
+        s.setSerializeSigning(true);
+        CHECK(s.ensure().find("one at a time") != std::string::npos);
+        CHECK(s.serializingSigning());
+        const std::string proxySock = std::getenv("SSH_AUTH_SOCK");
+        CHECK(proxySock != session.socketPath() && s.socketPath() == session.socketPath());
+        CHECK(probeAgent(proxySock).keys == 2);
+
+        std::string error;
+        CHECK(s.startPrivate(&error));
+        CHECK(std::string(std::getenv("SSH_AUTH_SOCK")) == proxySock);  // still the queue
+        CHECK(s.socketPath() != session.socketPath() && probeAgent(proxySock).keys == 0);
+        CHECK(s.returnToSession(&error));
+        CHECK(std::string(std::getenv("SSH_AUTH_SOCK")) == proxySock && probeAgent(proxySock).keys == 2);
+        unsetenv("SSH_AUTH_SOCK");
+    }
     // Switching between the session's agent and a private one
     {
         unsetenv("FAKE_AGENT_KEYS");

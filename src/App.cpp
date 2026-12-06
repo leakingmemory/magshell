@@ -28,6 +28,8 @@ public:
         auto agent = std::make_unique<AgentSession>(program && *program ? program : "ssh-agent");
         // A private agent asks through magshell when a security key needs a touch or PIN.
         agent->setAgentEnvironment(askpassEnvironment());
+        // Hardware keys (YubiKey) can't sign concurrently: queue signing requests.
+        agent->setSerializeSigning(true);
         const std::string agentNote = agent->ensure();
         auto* frame = new MainFrame(inventoryPath_, std::move(agent));
         frame->Show();

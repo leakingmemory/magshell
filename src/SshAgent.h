@@ -8,6 +8,8 @@
 #include <sys/types.h>
 #include <vector>
 
+#include "AgentProxy.h"
+
 namespace magshell {
 
 struct AgentStatus {
@@ -102,18 +104,30 @@ public:
     bool usingPrivate() const { return own_ && own_->running(); }
     // Whether the session had an agent we could go back to.
     bool hasSessionAgent() const { return !sessionSock_.empty(); }
-    std::string socketPath() const;  // of the agent in use
+    // The real agent in use (behind the proxy, if there is one).
+    std::string socketPath() const { return upstream_; }
     // Extra environment for private agents started from now on.
     void setAgentEnvironment(std::map<std::string, std::string> env) { agentEnv_ = std::move(env); }
 
+    // Put an AgentProxy in front of whichever agent is in use, so it gets one
+    // signing request at a time; SSH_AUTH_SOCK then names the proxy. Call
+    // before ensure().
+    void setSerializeSigning(bool on) { serialize_ = on; }
+    bool serializingSigning() const { return proxy_ && proxy_->running(); }
+    std::string proxyError() const { return proxyError_; }
+
 private:
-    void useOwn();
+    void use(const std::string& upstream);
 
     std::string program_;
     std::string sessionSock_;  // SSH_AUTH_SOCK of a session agent that answered at startup
     std::optional<std::string> sessionPid_;  // its SSH_AGENT_PID, if set
     std::unique_ptr<SshAgentProcess> own_;
     std::map<std::string, std::string> agentEnv_;
+    std::string upstream_;  // the real agent's socket
+    bool serialize_ = false;
+    std::unique_ptr<AgentProxy> proxy_;
+    std::string proxyError_;
 };
 
 // The environment that makes ssh, ssh-add and ssh-agent ask through magshell
