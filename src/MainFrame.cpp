@@ -1678,6 +1678,8 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AuditSsh, "Check SSH A&lgorithms...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_AuditAccounts, "Audit Login Acco&unts...")
+            ->Enable(st == ConnectionState::Connected && elevated_.count(data->name));
         menu.AppendSeparator();
         menu.Append(ID_AddHost, "Add &Host to This Group...");
     } else {
@@ -1691,6 +1693,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");
         menu.Append(ID_AuditSsh, "Check SSH A&lgorithms on Connected Hosts...");
+        menu.Append(ID_AuditAccounts, "Audit Login Acco&unts on Superuser Hosts...");
         menu.AppendSeparator();
         const bool ungrouped = data && data->name == "ungrouped";
         menu.Append(ID_AddHost, ungrouped ? "Add &Host..." : "Add &Host to Group...");
