@@ -6,13 +6,19 @@
 #include <wx/button.h>
 #include <wx/choicdlg.h>
 #include <wx/choice.h>
+#include <wx/checklst.h>
 #include <wx/clipbrd.h>
+#include <wx/dir.h>
+#include <wx/filedlg.h>
+#include <wx/ffile.h>
 #include <wx/listctrl.h>
+#include <wx/log.h>
 #include <wx/msgdlg.h>
 #include <wx/notebook.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
 #include <wx/stattext.h>
+#include <wx/textctrl.h>
 
 namespace magshell {
 
@@ -93,11 +99,18 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     auto* copy = new wxButton(this, wxID_COPY, "&Copy Public Key");
+    auto* add = new wxButton(this, wxID_ADD, "&Add Key...");
+    add->SetToolTip("Paste or load public keys and add them to the hosts you choose");
+    auto* spread = new wxButton(this, wxID_ANY, "Add to &Other Hosts...");
+    spread->SetToolTip("Add the selected key to the hosts that don't have it");
+    spreadButton_ = spread;
     auto* remove = new wxButton(this, wxID_REMOVE, "Re&move Key...");
     remove->SetToolTip("Comment out this key's lines in authorized_keys on the hosts you choose");
     auto* refresh = new wxButton(this, wxID_REFRESH, "&Refresh");
-    buttons->Add(copy, 0, wxRIGHT, 6);
-    buttons->Add(remove);
+    buttons->Add(add, 0, wxRIGHT, 6);
+    buttons->Add(spread, 0, wxRIGHT, 6);
+    buttons->Add(remove, 0, wxRIGHT, 18);
+    buttons->Add(copy);
     buttons->AddStretchSpacer();
     buttons->Add(refresh, 0, wxRIGHT, 6);
     buttons->Add(new wxButton(this, wxID_CLOSE));
@@ -115,6 +128,15 @@ KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::
     keys_->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) { showDetail(); });
     copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { copySelectedKey(); });
     remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { removeSelectedKey(); });
+    add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { addKeys({}); });
+    spread->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        const KeyRow* key = selectedKey();
+        if (!key || key->onHost.empty()) return;
+        const AuthorizedKey& k = key->onHost.begin()->second.front();
+        std::string line = k.type + " " + k.blob;
+        if (const std::string c = key->commonComment(); !c.empty()) line += " " + c;
+        addKeys(u(line));
+    });
     refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         setLoading();
         if (onRefresh) onRefresh();
@@ -141,6 +163,16 @@ void KeysDialog::setResult(const std::string& host, HostResult result) {
     if (it == results_.end()) return;
     it->second = std::move(result);
     rebuild();
+    if (addWhenLoaded_ && !loading()) {
+        addWhenLoaded_ = false;
+        CallAfter([this] { addKeys({}); });
+    }
+}
+
+bool KeysDialog::loading() const {
+    for (const auto& [host, result] : results_)
+        if (!result) return true;
+    return false;
 }
 
 const KeysDialog::KeyRow* KeysDialog::selectedKey() const {
@@ -270,6 +302,10 @@ void KeysDialog::showDetail() {
     detail_->Thaw();
     FindWindow(wxID_COPY)->Enable(key != nullptr);
     FindWindow(wxID_REMOVE)->Enable(key != nullptr);
+    std::size_t readable = 0;
+    for (const auto& [host, result] : results_)
+        if (result && result->error.empty()) ++readable;
+    spreadButton_->Enable(key != nullptr && key->onHost.size() < readable);
 }
 
 void KeysDialog::updateStatus() {
@@ -366,6 +402,300 @@ void KeysDialog::removeSelectedKey() {
     if (chosen.empty() || !onCommentOut) return;
     for (const auto& e : chosen) setLoading(e.host);
     onCommentOut(chosen);
+}
+
+}  // namespace magshell
+
+namespace magshell {
+
+namespace {
+
+// Line for authorized_keys, normalised: single spaces between the fields.
+std::string keyLine(const AuthorizedKey& k) {
+    std::string line;
+    if (!k.options.empty()) line = k.options + " ";
+    line += k.type + " " + k.blob;
+    if (!k.comment.empty()) line += " " + k.comment;
+    return line;
+}
+
+// The public keys in the local ~/.ssh/*.pub files, with their file names.
+std::vector<std::pair<std::string, AuthorizedKey>> localPublicKeys() {
+    std::vector<std::pair<std::string, AuthorizedKey>> out;
+    wxLogNull quiet;  // an unreadable ~/.ssh just means no suggestions
+    const wxString dirName = wxGetHomeDir() + "/.ssh";
+    if (!wxDir::Exists(dirName)) return out;
+    wxDir dir(dirName);
+    if (!dir.IsOpened()) return out;
+    std::vector<wxString> names;
+    wxString name;
+    for (bool more = dir.GetFirst(&name, "*.pub", wxDIR_FILES); more; more = dir.GetNext(&name))
+        names.push_back(name);
+    std::sort(names.begin(), names.end());
+    for (const auto& n : names) {
+        wxFFile f(dirName + "/" + n, "rb");
+        wxString content;
+        if (!f.IsOpened() || f.Length() > 64 * 1024 || !f.ReadAll(&content, wxConvUTF8)) continue;
+        for (auto& key : parseAuthorizedKeys(content.utf8_string()).keys)
+            out.emplace_back(n.utf8_string(), std::move(key));
+    }
+    return out;
+}
+
+// Asks for public keys and the hosts to add them to.
+class AddKeyDialog : public wxDialog {
+public:
+    struct Host {
+        std::string name;
+        std::string error;  // can't be changed: unreadable, not UTF-8, ...
+        std::set<std::string> active;  // identities of the keys it has
+    };
+
+    // A ready-made key offered in the drop-down.
+    struct Suggestion {
+        wxString label;
+        std::string line;
+    };
+
+    AddKeyDialog(wxWindow* parent, const wxString& text, std::vector<Host> hosts,
+                 std::vector<Suggestion> suggestions)
+        : wxDialog(parent, wxID_ANY, "Add Key", wxDefaultPosition, wxSize(900, 620),
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+          hosts_(std::move(hosts)), suggestions_(std::move(suggestions)) {
+        auto* sizer = new wxBoxSizer(wxVERTICAL);
+
+        auto* pickRow = new wxBoxSizer(wxHORIZONTAL);
+        pickRow->Add(new wxStaticText(this, wxID_ANY, "Choose a key:"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+        pick_ = new wxChoice(this, wxID_ANY);
+        pick_->Append(suggestions_.empty()
+                          ? wxString::FromUTF8("(no local keys in ~/.ssh, and no key only some hosts have)")
+                          : wxString::FromUTF8("— a local key from ~/.ssh, or one only some hosts have —"));
+        for (const auto& sg : suggestions_) pick_->Append(sg.label);
+        pick_->SetSelection(0);
+        pick_->Enable(!suggestions_.empty());
+        pickRow->Add(pick_, 1, wxALIGN_CENTER_VERTICAL);
+        sizer->Add(pickRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+        pick_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { useSuggestion(); });
+        sizer->Add(new wxStaticText(this, wxID_ANY,
+                                    "Public key(s), one per line as in a .pub file or authorized_keys "
+                                    "(options and comment allowed):"),
+                   0, wxALL, 8);
+        text_ = new wxTextCtrl(this, wxID_ANY, text, wxDefaultPosition, FromDIP(wxSize(-1, 110)),
+                               wxTE_MULTILINE | wxTE_DONTWRAP);
+        text_->SetFont(wxFont(wxFontInfo(9).Family(wxFONTFAMILY_TELETYPE)));
+        sizer->Add(text_, 0, wxEXPAND | wxLEFT | wxRIGHT, 8);
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        auto* load = new wxButton(this, wxID_ANY, "&Load from File...");
+        row->Add(load, 0, wxALIGN_CENTER_VERTICAL);
+        parsed_ = new wxStaticText(this, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+        row->Add(parsed_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, 12);
+        sizer->Add(row, 0, wxEXPAND | wxALL, 8);
+
+        sizer->Add(new wxStaticText(this, wxID_ANY, "Add to:"), 0, wxLEFT | wxRIGHT, 8);
+        list_ = new wxCheckListBox(this, wxID_ANY);
+        sizer->Add(list_, 1, wxEXPAND | wxALL, 8);
+
+        auto* buttons = new wxStdDialogButtonSizer;
+        ok_ = new wxButton(this, wxID_OK, "&Add");
+        buttons->AddButton(ok_);
+        buttons->AddButton(new wxButton(this, wxID_CANCEL));
+        buttons->Realize();
+        sizer->Add(buttons, 0, wxEXPAND | wxALL, 8);
+        SetSizer(sizer);
+
+        text_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { update(); });
+        list_->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent& e) {
+            // Hosts with nothing to add can't be ticked.
+            const auto i = static_cast<unsigned>(e.GetInt());
+            if (list_->IsChecked(i) && adds_[i] == 0) list_->Check(i, false);
+            updateOk();
+        });
+        load->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { loadFile(); });
+        update();
+        text_->SetFocus();
+    }
+
+    const std::vector<AuthorizedKey>& keys() const { return keys_; }
+
+    // Adds the chosen suggestion's line to the text, unless that key is already there.
+    void useSuggestion() {
+        const int i = pick_->GetSelection();
+        pick_->SetSelection(0);
+        if (i <= 0) return;
+        const std::string& line = suggestions_[static_cast<std::size_t>(i - 1)].line;
+        const auto key = parseAuthorizedKeyLine(line);
+        if (!key) return;
+        for (const auto& k : parseAuthorizedKeys(text_->GetValue().utf8_string()).keys)
+            if (k.identity() == key->identity()) return;
+        wxString current = text_->GetValue();
+        if (!current.empty() && !current.EndsWith("\n")) current += "\n";
+        text_->SetValue(current + u(line) + "\n");
+        text_->SetInsertionPointEnd();
+    }
+    std::vector<std::string> chosenHosts() const {
+        std::vector<std::string> out;
+        for (unsigned i = 0; i < list_->GetCount(); ++i)
+            if (list_->IsChecked(i)) out.push_back(hosts_[i].name);
+        return out;
+    }
+
+private:
+    void loadFile() {
+        wxFileDialog dlg(this, "Load public key", wxGetHomeDir() + "/.ssh", "",
+                         "Public keys (*.pub)|*.pub|All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (dlg.ShowModal() != wxID_OK) return;
+        wxFFile f(dlg.GetPath(), "rb");
+        wxString content;
+        if (!f.IsOpened() || !f.ReadAll(&content, wxConvUTF8)) return;
+        wxString current = text_->GetValue();
+        if (!current.empty() && !current.EndsWith("\n")) current += "\n";
+        text_->SetValue(current + content);
+    }
+
+    void update() {
+        keys_.clear();
+        wxString problem;
+        const std::string text = text_->GetValue().utf8_string();
+        if (text.find("PRIVATE KEY") != std::string::npos) {
+            problem = "This is a private key. Paste the public key (.pub) instead.";
+        } else {
+            std::set<std::string> seen;
+            const auto file = parseAuthorizedKeys(text);
+            for (const auto& k : file.keys)
+                if (seen.insert(k.identity()).second) keys_.push_back(k);
+            if (!file.invalid.empty())
+                problem = wxString::Format("Line %d: ", file.invalid[0].line) + u(file.invalid[0].error);
+        }
+        if (!problem.empty()) keys_.clear();
+
+        if (!problem.empty()) {
+            parsed_->SetForegroundColour(*wxRED);
+            parsed_->SetLabel(problem);
+        } else {
+            parsed_->SetForegroundColour(GetForegroundColour());
+            if (keys_.empty()) {
+                parsed_->SetLabel("No key yet.");
+            } else if (keys_.size() == 1) {
+                const auto& k = keys_[0];
+                parsed_->SetLabel(keyKind(k.type, sshKeyBits(k.type, k.material)) + "  " +
+                                  u(sshFingerprint(k.material)) + "  " + u(k.comment));
+            } else {
+                parsed_->SetLabel(wxString::Format("%zu keys.", keys_.size()));
+            }
+        }
+
+        list_->Clear();
+        adds_.clear();
+        for (const auto& h : hosts_) {
+            std::size_t n = 0;
+            if (h.error.empty())
+                for (const auto& k : keys_) n += !h.active.count(k.identity());
+            const wxString dash = wxString::FromUTF8("  —  ");
+            wxString label = u(h.name);
+            if (!h.error.empty()) label += dash + u(h.error);
+            else if (keys_.empty()) {}
+            else if (n == 0) label += dash + (keys_.size() == 1 ? "already has it" : "already has them all");
+            else if (n == keys_.size()) label += dash + (keys_.size() == 1 ? wxString("will get it")
+                                                                          : wxString::Format("will get all %zu", n));
+            else label += dash + wxString::Format("will get %zu, already has %zu", n, keys_.size() - n);
+            const unsigned i = list_->Append(label);
+            list_->Check(i, n > 0);
+            adds_.push_back(n);
+        }
+        updateOk();
+    }
+
+    void updateOk() {
+        bool any = false;
+        for (unsigned i = 0; i < list_->GetCount(); ++i) any |= list_->IsChecked(i);
+        ok_->Enable(any && !keys_.empty());
+    }
+
+    std::vector<Host> hosts_;
+    std::vector<Suggestion> suggestions_;
+    wxChoice* pick_ = nullptr;
+    std::vector<AuthorizedKey> keys_;
+    std::vector<std::size_t> adds_;  // keys each host would get
+    wxTextCtrl* text_ = nullptr;
+    wxStaticText* parsed_ = nullptr;
+    wxCheckListBox* list_ = nullptr;
+    wxButton* ok_ = nullptr;
+};
+
+}  // namespace
+
+void KeysDialog::addKeys(const wxString& text) {
+    std::vector<AddKeyDialog::Host> hosts;
+    for (const auto& name : hosts_) {
+        AddKeyDialog::Host h;
+        h.name = name;
+        const auto& result = results_[name];
+        if (!result) h.error = "still reading";
+        else if (!result->error.empty()) h.error = "cannot read: " + result->error;
+        else if (!result->utf8) h.error = "file is not valid UTF-8; edit it by hand";
+        else
+            for (const auto& k : result->file.keys) h.active.insert(k.identity());
+        hosts.push_back(std::move(h));
+    }
+
+    // How many of the readable hosts have each key, for the drop-down labels.
+    std::size_t readable = 0;
+    for (const auto& [name, result] : results_)
+        if (result && result->error.empty()) ++readable;
+    auto coverage = [&](const std::string& identity) {
+        for (const auto& row : rows_)
+            if (row.identity == identity) return row.onHost.size();
+        return std::size_t{0};
+    };
+    auto onHosts = [&](std::size_t n) {
+        if (n == 0) return wxString("on none of the hosts");
+        if (n == readable) return wxString(readable == 1 ? "already on the host" : "already on all hosts");
+        return wxString::Format("on %zu of %zu hosts", n, readable);
+    };
+
+    std::vector<AddKeyDialog::Suggestion> suggestions;
+    std::set<std::string> offered;
+    for (const auto& [file, key] : localPublicKeys()) {
+        if (!offered.insert(key.identity()).second) continue;
+        suggestions.push_back({u(file) + wxString::FromUTF8("  ·  ") + keyKind(key.type, sshKeyBits(key.type, key.material)) +
+                                   "  " + u(key.comment) + wxString::FromUTF8("  ·  ") + onHosts(coverage(key.identity())),
+                               keyLine(key)});
+    }
+    for (const auto& row : rows_) {  // most widespread first
+        if (row.onHost.size() >= readable || !offered.insert(row.identity).second) continue;
+        const AuthorizedKey& k = row.onHost.begin()->second.front();
+        std::string line = k.type + " " + k.blob;  // options are host-specific: left out
+        if (const std::string c = row.commonComment(); !c.empty()) line += " " + c;
+        suggestions.push_back({onHosts(row.onHost.size()) + wxString::FromUTF8("  ·  ") +
+                                   keyKind(row.type, row.bits) + "  " + u(row.commonComment()) + "  " +
+                                   u(row.fingerprint.substr(0, 19)) + wxString::FromUTF8("…"),
+                               line});
+    }
+
+    AddKeyDialog dlg(this, text, std::move(hosts), std::move(suggestions));
+    if (dlg.ShowModal() != wxID_OK || !onAppend) return;
+
+    std::vector<Append> edits;
+    for (const auto& host : dlg.chosenHosts()) {
+        const auto& result = results_[host];
+        if (!result || !result->error.empty()) continue;
+        std::set<std::string> active;
+        for (const auto& k : result->file.keys) active.insert(k.identity());
+        Append edit;
+        edit.host = host;
+        edit.sha256 = result->sha256;
+        for (const auto& k : dlg.keys()) {
+            if (active.count(k.identity())) continue;
+            edit.keys.emplace_back(keyLine(k), k.blob);
+            if (!edit.description.empty()) edit.description += ", ";
+            edit.description += sshFingerprint(k.material);
+            if (!k.comment.empty()) edit.description += " (" + k.comment + ")";
+        }
+        if (!edit.keys.empty()) edits.push_back(std::move(edit));
+    }
+    if (edits.empty()) return;
+    for (const auto& e : edits) setLoading(e.host);
+    onAppend(edits);
 }
 
 }  // namespace magshell

@@ -293,6 +293,50 @@ int main(int, char** argv0) {
         // The old hash no longer matches.
         r = comment(sha, json::array({{{"line", 3}, {"contains", other.substr(12)}}}));
         CHECK(r && !r->value("ok", true));
+
+        // Appending: keys already active are skipped, a commented-out one comes back.
+        auto shaOf = [&](const std::filesystem::path& p) {
+            const auto rd = roundTrip(c, {{"op", "authorized_keys"}, {"path", p.string()}});
+            return rd ? (*rd)["result"].value("sha256", "") : std::string();
+        };
+        auto append = [&](const std::filesystem::path& p, const std::string& expect, json keys) {
+            return roundTrip(c, {{"op", "authorized_keys_append"}, {"path", p.string()},
+                                 {"expect_sha256", expect}, {"keys", std::move(keys)}});
+        };
+        const std::string before = slurp();
+        r = append(file, sha, json::array({{{"text", ed + " new"}, {"material", blob}}}));
+        CHECK(r && !r->value("ok", true) && r->value("error", "").find("changed") != std::string::npos);
+        r = append(file, shaOf(file),
+                   json::array({{{"text", other + " bob again"}, {"material", other.substr(12)}},
+                                {{"text", ed + " alice back"}, {"material", blob}}}));
+        CHECK(r && r->value("ok", false));
+        CHECK(r && (*r)["result"].value("added", 0) == 1 && (*r)["result"].value("skipped", 0) == 1);
+        CHECK(slurp() == before + ed + " alice back\n");
+        CHECK(std::filesystem::status(file).permissions() ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+               std::filesystem::perms::group_read));
+
+        // A file without a final newline gets one before the new key.
+        const auto noEol = dir / "no-eol";
+        std::ofstream(noEol, std::ios::binary) << other << " bob";
+        r = append(noEol, shaOf(noEol), json::array({{{"text", ed + " alice"}, {"material", blob}}}));
+        CHECK(r && r->value("ok", false));
+        {
+            std::ifstream in(noEol, std::ios::binary);
+            CHECK(std::string(std::istreambuf_iterator<char>(in), {}) == other + " bob\n" + ed + " alice\n");
+        }
+
+        // A missing ~/.ssh and file are created with safe permissions.
+        const auto fresh = dir / "home" / ".ssh" / "authorized_keys";
+        std::filesystem::create_directories(dir / "home");
+        r = append(fresh, shaOf(fresh), json::array({{{"text", ed + " alice"}, {"material", blob}}}));
+        CHECK(r && r->value("ok", false) && (*r)["result"].value("created", false));
+        CHECK(std::filesystem::status(fresh.parent_path()).permissions() == std::filesystem::perms::owner_all);
+        CHECK(std::filesystem::status(fresh).permissions() ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+        // Multi-line text is refused.
+        r = append(fresh, shaOf(fresh), json::array({{{"text", "a\nb"}, {"material", "zz"}}}));
+        CHECK(r && !r->value("ok", true));
         c.disconnect();
     }
 

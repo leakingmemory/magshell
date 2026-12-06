@@ -51,6 +51,18 @@ public:
     };
     std::function<void(const std::vector<CommentOut>& edits)> onCommentOut;
 
+    // Append keys to one host's file.
+    struct Append {
+        std::string host;
+        std::string sha256;  // the file as the dialog saw it (empty file if missing)
+        std::vector<std::pair<std::string, std::string>> keys;  // full line, base64 material
+        std::string description;  // for the log
+    };
+    std::function<void(const std::vector<Append>& edits)> onAppend;
+
+    // Opens the add-key dialog once every host has been read.
+    void addKeyWhenLoaded() { addWhenLoaded_ = true; }
+
 private:
     struct KeyRow {
         std::string identity;
@@ -69,6 +81,9 @@ private:
     const KeyRow* selectedKey() const;
     void copySelectedKey();
     void removeSelectedKey();
+    // Asks for keys (prefilled with `text`) and the hosts to add them to.
+    void addKeys(const wxString& text);
+    bool loading() const;
 
     std::vector<std::string> hosts_;
     std::map<std::string, std::optional<HostResult>> results_;  // nullopt: loading
@@ -80,6 +95,8 @@ private:
     wxListView* detail_ = nullptr;
     wxListView* problems_ = nullptr;
     wxStaticText* status_ = nullptr;
+    wxWindow* spreadButton_ = nullptr;
+    bool addWhenLoaded_ = false;
 };
 
 }  // namespace magshell

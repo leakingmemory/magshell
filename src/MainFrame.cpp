@@ -37,6 +37,7 @@ enum {
     ID_CloseTab,
     ID_NextHost,
     ID_ListKeys,
+    ID_AddKey,
     ID_PrevHost,
 };
 
@@ -127,6 +128,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     auto* keysMenu = new wxMenu;
     keysMenu->Append(ID_ListKeys, "&List Authorized Keys...\tCtrl+Shift+A",
                      "Show the keys in ~/.ssh/authorized_keys on the selected connected hosts");
+    keysMenu->Append(ID_AddKey, "&Add Key...",
+                     "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
 
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
@@ -183,6 +186,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
     Bind(wxEVT_MENU, &MainFrame::onListKeys, this, ID_ListKeys);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openKeysDialog(true); }, ID_AddKey);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
@@ -749,7 +753,9 @@ void MainFrame::onAbout(wxCommandEvent&) {
     wxAboutBox(info, this);
 }
 
-void MainFrame::onListKeys(wxCommandEvent&) {
+void MainFrame::onListKeys(wxCommandEvent&) { openKeysDialog(false); }
+
+void MainFrame::openKeysDialog(bool add) {
     const std::vector<std::string> hosts = selectedHosts();
     std::size_t connected = 0;
     for (const auto& h : hosts) connected += stateOf(h) == ConnectionState::Connected;
@@ -769,6 +775,8 @@ void MainFrame::onListKeys(wxCommandEvent&) {
     auto* dlg = new KeysDialog(this, what, hosts);
     keyDialogs_[id] = dlg;
     dlg->onRefresh = [this, id] { readKeys(id); };
+    dlg->onAppend = [this, id](const std::vector<KeysDialog::Append>& edits) { appendKeys(id, edits); };
+    if (add) dlg->addKeyWhenLoaded();
     dlg->onCommentOut = [this, id](const std::vector<KeysDialog::CommentOut>& edits) {
         commentOutKeys(id, edits);
     };
@@ -826,32 +834,58 @@ void MainFrame::commentOutKeys(std::uint64_t dialogId,
     for (const auto& edit : edits) {
         json lines = json::array();
         for (const auto& [line, blob] : edit.lines) lines.push_back({{"line", line}, {"contains", blob}});
-        const json req = {{"op", "authorized_keys_comment"}, {"expect_sha256", edit.sha256},
-                          {"prefix", prefix.utf8_string()}, {"lines", lines}};
-        const std::string host = edit.host, what = edit.description;
-        // Logged and re-read on the GUI thread, so the dialog shows the result.
-        auto done = [this, dialogId, host, what](bool ok, const std::string& detail) {
-            appendLog(host, ok ? "commented out key " + wxString::FromUTF8(what) + " in " +
-                                     wxString::FromUTF8(detail)
-                               : "could not remove key " + wxString::FromUTF8(what) + ": " +
-                                     wxString::FromUTF8(detail));
-            if (!ok)
-                if (KeysDialog* d = keyDialog(dialogId))
-                    wxMessageBox(wxString::FromUTF8(host + ": " + detail), "Remove Key",
-                                 wxOK | wxICON_ERROR, d);
-            const std::vector<std::string> only{host};
-            readKeys(dialogId, &only);
-        };
-        Connection* conn = connectedConnection(host);
-        const bool sent = conn && conn->request(req, [this, done](const json& reply) {
-            const bool ok = reply.value("ok", false);
-            std::string detail =
-                ok ? reply["result"].value("path", "authorized_keys") : reply.value("error", "failed");
-            if (detail.rfind("ValueError: ", 0) == 0) detail.erase(0, 12);  // our own refusals
-            CallAfter([done, ok, detail] { done(ok, detail); });
-        });
-        if (!sent) done(false, "not connected");
+        sendKeyEdit(dialogId, edit.host,
+                    {{"op", "authorized_keys_comment"}, {"expect_sha256", edit.sha256},
+                     {"prefix", prefix.utf8_string()}, {"lines", lines}},
+                    "remove", edit.description);
     }
+}
+
+void MainFrame::appendKeys(std::uint64_t dialogId, const std::vector<KeysDialog::Append>& edits) {
+    for (const auto& edit : edits) {
+        json keys = json::array();
+        for (const auto& [text, blob] : edit.keys) keys.push_back({{"text", text}, {"material", blob}});
+        sendKeyEdit(dialogId, edit.host,
+                    {{"op", "authorized_keys_append"}, {"expect_sha256", edit.sha256}, {"keys", keys}},
+                    "add", edit.description);
+    }
+}
+
+void MainFrame::sendKeyEdit(std::uint64_t dialogId, const std::string& host, const json& req,
+                            const std::string& action, const std::string& what) {
+    // Logged and re-read on the GUI thread, so the dialog shows the result.
+    auto done = [this, dialogId, host, action, what](bool ok, const std::string& detail) {
+        const wxString key = wxString::FromUTF8(what);
+        if (ok)
+            appendLog(host, (action == "add" ? "added key " + key + " to " : "commented out key " + key + " in ") +
+                                wxString::FromUTF8(detail));
+        else
+            appendLog(host, "could not " + wxString::FromUTF8(action) + " key " + key + ": " +
+                                wxString::FromUTF8(detail));
+        if (!ok)
+            if (KeysDialog* d = keyDialog(dialogId))
+                wxMessageBox(wxString::FromUTF8(host + ": " + detail),
+                             action == "add" ? "Add Key" : "Remove Key", wxOK | wxICON_ERROR, d);
+        const std::vector<std::string> only{host};
+        readKeys(dialogId, &only);
+    };
+    Connection* conn = connectedConnection(host);
+    const bool sent = conn && conn->request(req, [this, done](const json& reply) {
+        const bool ok = reply.value("ok", false);
+        std::string detail;
+        if (ok) {
+            const json res = reply.value("result", json::object());
+            detail = res.value("path", "authorized_keys");
+            if (res.value("created", false)) detail += " (created)";
+            if (const int skipped = res.value("skipped", 0); skipped > 0)
+                detail += " (" + std::to_string(skipped) + " already present, skipped)";
+        } else {
+            detail = reply.value("error", "failed");
+            if (detail.rfind("ValueError: ", 0) == 0) detail.erase(0, 12);  // our own refusals
+        }
+        CallAfter([done, ok, detail] { done(ok, detail); });
+    });
+    if (!sent) done(false, "not connected");
 }
 
 void MainFrame::onConnect(wxCommandEvent&) {
@@ -927,6 +961,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_OpenShell, "Open &Shell")->Enable(st == ConnectionState::Connected);
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
     } else {
         menu.Append(ID_Connect, "&Connect All");
         menu.Append(ID_ConnectSuperuser, "Connect All as &Superuser...");
@@ -936,6 +971,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_OpenShell, "Open &Shells on Connected Hosts");
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
+        menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");
     }
     PopupMenu(&menu);
 }

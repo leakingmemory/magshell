@@ -91,6 +91,12 @@ private:
     void onQuit(wxCommandEvent&);
     void onAbout(wxCommandEvent&);
     void onListKeys(wxCommandEvent&);
+    // Opens a keys dialog for the selection; `add` starts the add-key flow.
+    void openKeysDialog(bool add);
+    void appendKeys(std::uint64_t dialogId, const std::vector<KeysDialog::Append>& edits);
+    // Sends a key edit, logs the outcome and re-reads the host into the dialog.
+    void sendKeyEdit(std::uint64_t dialogId, const std::string& host, const nlohmann::json& req,
+                     const std::string& action, const std::string& what);
     // Reads authorized_keys for the dialog's hosts (or just `only`).
     void readKeys(std::uint64_t dialogId, const std::vector<std::string>* only = nullptr);
     KeysDialog* keyDialog(std::uint64_t dialogId);

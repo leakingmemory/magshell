@@ -358,13 +358,17 @@ MAX_KEYS_FILE = 4 * 1024 * 1024
 _keys_lock = threading.Lock()  # one edit at a time
 
 
+def _keys_owner(req):
+    import pwd
+    name = req.get("user")
+    return pwd.getpwnam(name) if name else pwd.getpwuid(os.getuid())
+
+
 def _keys_path(req):
     """(user name, path) of the authorized_keys file a request is about: that of
     `user` (default: the user we run as), or the file at `path` (for an
     AuthorizedKeysFile outside ~/.ssh)."""
-    import pwd
-    name = req.get("user")
-    pw = pwd.getpwnam(name) if name else pwd.getpwuid(os.getuid())
+    pw = _keys_owner(req)
     return pw.pw_name, req.get("path") or os.path.join(pw.pw_dir, ".ssh", "authorized_keys")
 
 
@@ -394,18 +398,25 @@ def op_authorized_keys(req):
             "sha256": hashlib.sha256(data).hexdigest(), "utf8": utf8}
 
 
-def _replace_file(path, data):
+def _replace_file(path, data, new_owner=None):
     """Atomically replaces `path` (following symlinks) with `data`, keeping
     its permissions and owner: sshd's StrictModes rejects a file that has
-    become group/world-writable or changed hands."""
+    become group/world-writable or changed hands. A file that doesn't exist
+    yet is created 0600, owned by `new_owner` (uid, gid) if we are root."""
     real = os.path.realpath(path)
-    st = os.stat(real)
+    try:
+        st = os.stat(real)
+        mode, owner = stat_mod.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+    except OSError as e:
+        if e.errno != errno.ENOENT:
+            raise
+        mode, owner = 0o600, new_owner
     import tempfile
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix=".authorized_keys.magshell-")
     try:
-        os.fchmod(fd, stat_mod.S_IMODE(st.st_mode))
-        if os.geteuid() == 0 and (st.st_uid, st.st_gid) != (0, 0):
-            os.fchown(fd, st.st_uid, st.st_gid)
+        os.fchmod(fd, mode)
+        if os.geteuid() == 0 and owner and owner != (0, 0):
+            os.fchown(fd, owner[0], owner[1])
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view):]
@@ -465,10 +476,60 @@ def op_authorized_keys_comment(req):
             "sha256": hashlib.sha256(new).hexdigest()}
 
 
+def op_authorized_keys_append(req):
+    """Appends key lines to an authorized_keys file. Each entry of `keys` is
+    {"text": full line, "material": base64 key material}; a key whose
+    material already appears on an active (uncommented) line is skipped.
+    Refuses if the file no longer hashes to `expect_sha256` (a missing file
+    hashes as empty). Creates ~/.ssh (0700) and the file (0600) if needed."""
+    pw = _keys_owner(req)
+    user, path = _keys_path(req)
+    with _keys_lock:
+        try:
+            data = _read_keys_file(path)
+        except (IOError, OSError) as e:
+            if e.errno != errno.ENOENT:
+                raise
+            data = None
+        if hashlib.sha256(data or b"").hexdigest() != req["expect_sha256"]:
+            raise ValueError("%s has changed since it was read; refresh and try again" % path)
+
+        present = set()
+        for line in (data or b"").split(b"\n"):
+            if not line.lstrip().startswith(b"#"):
+                present.update(line.split())
+        added, skipped, new = 0, 0, data or b""
+        for entry in req["keys"]:
+            text = entry["text"].encode("utf-8")
+            if b"\n" in text or b"\r" in text:
+                raise ValueError("a key must be a single line")
+            material = entry["material"].encode("utf-8")
+            if material in present:
+                skipped += 1
+                continue
+            if new and not new.endswith(b"\n"):
+                new += b"\n"
+            new += text + b"\n"
+            present.add(material)
+            added += 1
+
+        if added:
+            ssh_dir = os.path.dirname(os.path.realpath(path))
+            if data is None and not os.path.isdir(ssh_dir):
+                os.mkdir(ssh_dir, 0o700)  # e.g. a fresh account without ~/.ssh
+                if os.geteuid() == 0 and pw.pw_uid != 0:
+                    os.chown(ssh_dir, pw.pw_uid, pw.pw_gid)
+            _replace_file(path, new, (pw.pw_uid, pw.pw_gid))
+    return {"user": user, "path": path, "added": added, "skipped": skipped,
+            "created": data is None and added > 0,
+            "sha256": hashlib.sha256(new).hexdigest()}
+
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
     "authorized_keys_comment": op_authorized_keys_comment,
+    "authorized_keys_append": op_authorized_keys_append,
     "info": op_info,
     "exec": op_exec,
     "pty_open": op_pty_open,
