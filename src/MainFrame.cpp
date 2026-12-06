@@ -60,6 +60,7 @@ enum {
     ID_AgentAddKeys,
     ID_AgentList,
     ID_AgentPrivate,
+    ID_AgentSecurityKey,
     ID_AgentSession,
 };
 
@@ -177,6 +178,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     keysMenu->AppendSeparator();
     keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent...",
                      "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
+    keysMenu->Append(ID_AgentSecurityKey, "Load Keys from Security &Key",
+                     "Load the resident keys on a FIDO security key (e.g. a YubiKey) into ssh-agent; "
+                     "asks for the key's PIN");
     keysMenu->Append(ID_AgentList, "List Keys in Agen&t", "Show the keys ssh-agent holds in the log");
     keysMenu->Append(ID_AgentPrivate, "Start a &Private Agent...",
                      "Use a new, empty ssh-agent of magshell's own instead of the session's");
@@ -240,6 +244,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAgentKeysDialog(); }, ID_AgentAddKeys);
     Bind(wxEVT_MENU, &MainFrame::onStartPrivateAgent, this, ID_AgentPrivate);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-K"}, "keys from the security key"); }, ID_AgentSecurityKey);
     Bind(wxEVT_MENU, &MainFrame::onReturnToSessionAgent, this, ID_AgentSession);
     Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && !agent_->usingPrivate()); },
          ID_AgentPrivate);
@@ -602,7 +607,11 @@ void MainFrame::connectHost(const std::string& host, const std::string* password
 
     loggedState_.erase(host);
     auto& slot = connections_[host];
+    const bool viaSsh = !sshConfigQueryCommand(argv).empty();
     slot = std::make_unique<Connection>(std::move(argv), std::move(cb));  // drops any old one
+    // ssh has no terminal: security-key PINs and "touch your key" notices go
+    // through magshell. Not for local connections, whose shells would inherit it.
+    if (viaSsh) slot->setEnvironment(askpassEnvironment());
     if (password) {
         elevated_.insert(host);
         slot->setElevation(*password);
@@ -1065,9 +1074,7 @@ void MainFrame::runSshAdd(const std::vector<std::string>& args, const wxString& 
     // magshell itself, started in its askpass mode.
     wxExecuteEnv env;
     wxGetEnvMap(&env.env);
-    env.env["SSH_ASKPASS"] = wxStandardPaths::Get().GetExecutablePath();
-    env.env["SSH_ASKPASS_REQUIRE"] = "force";
-    env.env["MAGSHELL_ASKPASS"] = "1";
+    for (const auto& [k, v] : askpassEnvironment()) env.env[wxString::FromUTF8(k)] = wxString::FromUTF8(v);
     env.cwd = wxGetHomeDir();
 
     std::vector<wxString> argv{"ssh-add"};

@@ -167,6 +167,23 @@ int main(int, char** argv0) {
         CHECK(kill(pid, 0) != 0);  // reaped
         unsetenv("FAKE_AGENT_KEYS");
     }
+    // Extra environment for the agent (e.g. SSH_ASKPASS for security-key prompts)
+    {
+        setenv("FAKE_AGENT_REPORT_ENV", "SSH_ASKPASS", 1);
+        setenv("SSH_ASKPASS", "/old/askpass", 1);
+        SshAgentProcess agent;
+        CHECK(agent.start(fake, base.string(), nullptr, std::chrono::seconds(5), {{"SSH_ASKPASS", "/new/askpass"}}));
+        const auto ids = listAgentIdentities(agent.socketPath());
+        CHECK(ids && ids->size() == 1 && (*ids)[0].comment == "SSH_ASKPASS=/new/askpass");
+        CHECK(std::string(std::getenv("SSH_ASKPASS")) == "/old/askpass");  // ours is untouched
+        unsetenv("FAKE_AGENT_REPORT_ENV");
+        unsetenv("SSH_ASKPASS");
+
+        const auto env = askpassEnvironment();
+        CHECK(env.count("SSH_ASKPASS") && fs::path(env.at("SSH_ASKPASS")).filename() == "ssh_agent_test");
+        CHECK(env.count("SSH_ASKPASS_REQUIRE") && env.at("SSH_ASKPASS_REQUIRE") == "force");
+        CHECK(env.count("MAGSHELL_ASKPASS") && env.at("MAGSHELL_ASKPASS") == "1");
+    }
     // Destruction stops it too
     {
         std::string sock;

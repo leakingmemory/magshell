@@ -202,6 +202,21 @@ int main(int, char** argv0) {
             CHECK(res.value("rc", 0) == 3);
         }
 
+        // The transport's environment reaches the agent and its commands.
+        {
+            setenv("MAGSHELL_ENV_REPLACED", "old", 1);
+            std::string err;
+            Connection e(buildConnectCommand("local", {{"ansible_connection", "local"}}, &err), logToStderr());
+            e.setEnvironment({{"MAGSHELL_ENV_ADDED", "from magshell"}, {"MAGSHELL_ENV_REPLACED", "new"}});
+            e.start();
+            CHECK(waitFor(e, ConnectionState::Connected));
+            const auto env = roundTrip(e, {{"op", "exec"},
+                                           {"shell", "echo \"$MAGSHELL_ENV_ADDED|$MAGSHELL_ENV_REPLACED\""}});
+            CHECK(env && env->value("result", json::object()).value("stdout", "") == "from magshell|new\n");
+            e.disconnect();
+            unsetenv("MAGSHELL_ENV_REPLACED");
+        }
+
         const auto bad = roundTrip(c, {{"op", "nope"}});
         CHECK(bad && !bad->value("ok", true));
 

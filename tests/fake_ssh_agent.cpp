@@ -55,6 +55,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i < initial; ++i)
         ids.emplace_back(wire("ssh-ed25519") + wire(std::string(32, char('A' + i))), "fake" + std::to_string(i));
 
+    // FAKE_AGENT_REPORT_ENV=NAME: an identity whose comment is NAME=<value in our environment>.
+    if (const char* name = std::getenv("FAKE_AGENT_REPORT_ENV")) {
+        const char* value = std::getenv(name);
+        ids.emplace_back(wire("ssh-ed25519") + wire(std::string(32, 'e')),
+                         std::string(name) + "=" + (value ? value : "(unset)"));
+    }
     // FAKE_AGENT_HEX: comma-separated hex public key blobs to hold from the start.
     if (const char* hex = std::getenv("FAKE_AGENT_HEX")) {
         std::string blob;

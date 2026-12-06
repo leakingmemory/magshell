@@ -83,6 +83,10 @@ public:
     // Call before start().
     void setElevation(std::string password);
 
+    // Variables added to (or replacing) ours in the transport's environment,
+    // e.g. SSH_ASKPASS for security-key PIN prompts. Call before start().
+    void setEnvironment(std::map<std::string, std::string> vars) { extraEnv_ = std::move(vars); }
+
 private:
     void run();
     bool keepalive();  // returns true if the agent is unresponsive
@@ -118,6 +122,7 @@ private:
     std::chrono::steady_clock::time_point pingSentAt_;  // epoch => ping right after hello
     bool pingOutstanding_ = false;
     std::optional<std::chrono::milliseconds> latency_;
+    std::map<std::string, std::string> extraEnv_;
     bool elevate_ = false;
     std::string password_;
 

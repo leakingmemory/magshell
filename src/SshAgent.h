@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -66,8 +67,10 @@ public:
     // Starts `program` (normally "ssh-agent") with its socket in a new 0700
     // directory under `baseDir`, and waits until it answers. Returns false
     // with `error` set if it couldn't.
+    // `env` is added to (or replaces) our environment for the agent.
     bool start(const std::string& program, const std::string& baseDir, std::string* error,
-               std::chrono::milliseconds timeout = std::chrono::seconds(5));
+               std::chrono::milliseconds timeout = std::chrono::seconds(5),
+               const std::map<std::string, std::string>& env = {});
     void stop();
 
     bool running() const { return pid_ > 0; }
@@ -102,6 +105,8 @@ public:
     // Whether the session had an agent we could go back to.
     bool hasSessionAgent() const { return !sessionSock_.empty(); }
     std::string socketPath() const;  // of the agent in use
+    // Extra environment for private agents started from now on.
+    void setAgentEnvironment(std::map<std::string, std::string> env) { agentEnv_ = std::move(env); }
 
 private:
     void useOwn();
@@ -110,7 +115,14 @@ private:
     std::string sessionSock_;  // SSH_AUTH_SOCK of a session agent that answered at startup
     std::optional<std::string> sessionPid_;  // its SSH_AGENT_PID, if set
     std::unique_ptr<SshAgentProcess> own_;
+    std::map<std::string, std::string> agentEnv_;
 };
+
+// The environment that makes ssh, ssh-add and ssh-agent ask through magshell
+// (SSH_ASKPASS in its askpass mode) for passphrases, security-key PINs and
+// "touch your key" notices, since they have no terminal. Empty if magshell's
+// own path can't be found.
+std::map<std::string, std::string> askpassEnvironment();
 
 // Where our agent's socket directory goes: $XDG_RUNTIME_DIR, else $TMPDIR, else /tmp.
 std::string agentBaseDir();

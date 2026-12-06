@@ -26,6 +26,8 @@ public:
         // $MAGSHELL_SSH_AGENT overrides the agent program (for testing).
         const char* program = std::getenv("MAGSHELL_SSH_AGENT");
         auto agent = std::make_unique<AgentSession>(program && *program ? program : "ssh-agent");
+        // A private agent asks through magshell when a security key needs a touch or PIN.
+        agent->setAgentEnvironment(askpassEnvironment());
         const std::string agentNote = agent->ensure();
         auto* frame = new MainFrame(inventoryPath_, std::move(agent));
         frame->Show();
@@ -58,10 +60,13 @@ private:
         if (k == "confirm")
             return wxMessageBox(prompt, "magshell", wxYES_NO | wxICON_QUESTION) == wxYES ? 0 : 1;
         if (k == "none") {
-            wxMessageBox(prompt, "magshell", wxOK | wxICON_INFORMATION);
+            // A notice that ssh closes itself, e.g. while a security key waits for a touch.
+            wxString text = prompt;
+            if (prompt.StartsWith("Confirm user presence")) text += "\n\nTouch your security key to continue.";
+            wxMessageBox(text, "magshell", wxOK | wxICON_INFORMATION);
             return 0;
         }
-        wxPasswordEntryDialog dlg(nullptr, prompt, "magshell: ssh-add");
+        wxPasswordEntryDialog dlg(nullptr, prompt, "magshell");
         if (dlg.ShowModal() != wxID_OK) return 1;
         const std::string answer = dlg.GetValue().utf8_string();
         std::fwrite(answer.data(), 1, answer.size(), stdout);

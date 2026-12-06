@@ -23,6 +23,8 @@
 #include <sys/prctl.h>
 #endif
 
+extern char** environ;
+
 namespace magshell {
 
 namespace {
@@ -254,6 +256,15 @@ AgentStatus probeAgent(const std::string& socketPath, std::chrono::milliseconds 
     return st;
 }
 
+std::map<std::string, std::string> askpassEnvironment() {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return {};
+    return {{"SSH_ASKPASS", std::string(buf, static_cast<std::size_t>(n))},
+            {"SSH_ASKPASS_REQUIRE", "force"},  // there's no terminal to ask on anyway
+            {"MAGSHELL_ASKPASS", "1"}};
+}
+
 std::string agentBaseDir() {
     for (const char* var : {"XDG_RUNTIME_DIR", "TMPDIR"}) {
         const char* v = std::getenv(var);
@@ -266,7 +277,7 @@ std::string agentBaseDir() {
 SshAgentProcess::~SshAgentProcess() { stop(); }
 
 bool SshAgentProcess::start(const std::string& program, const std::string& baseDir, std::string* error,
-                            std::chrono::milliseconds timeout) {
+                            std::chrono::milliseconds timeout, const std::map<std::string, std::string>& env) {
     auto fail = [&](std::string msg) {
         if (error) *error = std::move(msg);
         stop();
@@ -279,6 +290,17 @@ bool SshAgentProcess::start(const std::string& program, const std::string& baseD
     dir_ = tmpl;  // mkdtemp makes it 0700
     socket_ = dir_ + "/agent.sock";
     if (socket_.size() >= sizeof(sockaddr_un{}.sun_path)) return fail("socket path too long: " + socket_);
+
+    // The child's environment, built before fork (no allocation after it).
+    std::vector<std::string> envStrings;
+    for (char** e = environ; *e; ++e) {
+        const std::string entry = *e;
+        if (!env.count(entry.substr(0, entry.find('=')))) envStrings.push_back(entry);
+    }
+    for (const auto& [k, v] : env) envStrings.push_back(k + "=" + v);
+    std::vector<char*> envp;
+    for (auto& e : envStrings) envp.push_back(e.data());
+    envp.push_back(nullptr);
 
     const pid_t parent = getpid();
     const pid_t pid = fork();
@@ -300,6 +322,7 @@ bool SshAgentProcess::start(const std::string& program, const std::string& baseD
             dup2(devnull, 1);
             dup2(devnull, 2);
         }
+        environ = envp.data();
         execlp(program.c_str(), program.c_str(), "-D", "-a", socket_.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
@@ -379,7 +402,7 @@ std::string AgentSession::ensure() {
 
 bool AgentSession::startPrivate(std::string* error) {
     auto agent = std::make_unique<SshAgentProcess>();
-    if (!agent->start(program_, agentBaseDir(), error)) return false;
+    if (!agent->start(program_, agentBaseDir(), error, std::chrono::seconds(5), agentEnv_)) return false;
     own_ = std::move(agent);  // replaces (and stops) an earlier private agent
     useOwn();
     return true;
