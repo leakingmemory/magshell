@@ -131,7 +131,13 @@ void GlusterDialog::rebuild() {
         else if (!r->error.empty()) failed.push_back(host + ": " + r->error);
         else ok.emplace_back(host, r->result);
     }
-    report_ = buildGlusterReport(ok);
+    try {
+        report_ = buildGlusterReport(ok);
+    } catch (const std::exception& e) {
+        // A reply of an unexpected shape: say so rather than take the program down.
+        report_ = GlusterReport{};
+        report_.notes.push_back(std::string("couldn't put the replies together: ") + e.what());
+    }
 
     tree_->Freeze();
     tree_->DeleteAllItems();

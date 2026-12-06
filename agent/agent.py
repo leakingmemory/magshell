@@ -1907,7 +1907,8 @@ def _relative(path):
 def _new_stream(kind, **fields):
     import uuid
     sid = uuid.uuid4().hex
-    s = dict(kind=kind, done=0, **fields)
+    # Its lock: one read or write at a time, and none while it is being closed.
+    s = dict(kind=kind, done=0, lock=threading.Lock(), closed=False, **fields)
     with _copy_lock:
         _copy_streams[sid] = s
     return sid, s
@@ -1967,6 +1968,13 @@ def op_brick_read_open(req):
 def op_stream_read(req):
     """Up to `size` bytes of a read stream; eof (and how it ended) at the end."""
     s = _get_stream(req)
+    with s["lock"]:
+        if s["closed"]:
+            raise KeyError("the copy stream was stopped")
+        return _stream_read(req, s)
+
+
+def _stream_read(req, s):
     size = max(1, min(int(req.get("size") or 524288), 4 << 20))
     chunks, got = [], 0
     while got < size:
@@ -1986,10 +1994,12 @@ def op_stream_read(req):
 
 
 def _close_stream(sid, what):
+    """Ends a stream normally; the caller holds its lock."""
     with _copy_lock:
         s = _copy_streams.pop(sid, None)
     if s is None:
         return {}
+    s["closed"] = True
     result = {}
     if s["proc"] is not None:
         if s["kind"] == "write":
@@ -2052,6 +2062,13 @@ def op_mount_write_open(req):
 def op_stream_write(req):
     s = _get_stream(req)
     data = base64.b64decode(req.get("data") or "")
+    with s["lock"]:
+        if s["closed"]:
+            raise KeyError("the copy stream was stopped")
+        return _stream_write(req, s, data)
+
+
+def _stream_write(req, s, data):
     view = memoryview(data)
     while view:
         try:
@@ -2068,7 +2085,12 @@ def op_stream_write(req):
 
 def op_stream_close(req):
     """Ends a stream: for a write, waits for tar to finish unpacking."""
-    r = _close_stream(req.get("stream"), "unpacking into the mount" if req.get("write") else "reading the brick")
+    with _copy_lock:
+        s = _copy_streams.get(req.get("stream"))
+    if s is None:
+        raise KeyError("no such copy stream")
+    with s["lock"]:
+        r = _close_stream(req.get("stream"), "unpacking into the mount" if req.get("write") else "reading the brick")
     if r.get("error"):
         raise ValueError(r["error"])
     return r
@@ -2080,19 +2102,29 @@ def op_stream_abort(req):
         s = _copy_streams.pop(req.get("stream"), None)
     if s is None:
         return {"aborted": False}
+    # Kill tar first: a read or write blocked on it then returns, and its lock is free.
     if s["proc"] is not None:
         _kill_group(s["proc"])
-        try:
-            s["proc"].wait()
-        except Exception:
-            pass
-        with _children_lock:
-            _children.discard(s["proc"])
-    else:
-        try:
-            os.close(s["fd"])
-        except OSError:
-            pass
+    with s["lock"]:
+        s["closed"] = True
+        if s["proc"] is not None:
+            try:
+                s["proc"].wait()
+            except Exception:
+                pass
+            for f in (s["proc"].stdin, s["proc"].stdout, s["proc"].stderr):
+                try:
+                    if f:
+                        f.close()
+                except OSError:
+                    pass
+            with _children_lock:
+                _children.discard(s["proc"])
+        else:
+            try:
+                os.close(s["fd"])
+            except OSError:
+                pass
     return {"aborted": True, "path": s.get("dest", "")}
 
 OPS = {

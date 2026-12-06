@@ -575,6 +575,18 @@ void Connection::log(const std::string& line) {
     if (!silent_ && callbacks_.onLog) callbacks_.onLog(line);
 }
 
+// A callback that throws on the reader thread would end the program
+// (std::terminate): log it instead.
+void Connection::safeCall(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        log(std::string("internal error handling a reply: ") + e.what());
+    } catch (...) {
+        log("internal error handling a reply");
+    }
+}
+
 void Connection::failPending(const std::string& error) {
     std::map<std::int64_t, Reply> pending;
     {
@@ -582,7 +594,7 @@ void Connection::failPending(const std::string& error) {
         pending.swap(pending_);
     }
     for (auto& [id, cb] : pending)
-        if (cb) cb(json{{"type", "reply"}, {"id", id}, {"ok", false}, {"error", error}});
+        if (cb) safeCall([&] { cb(json{{"type", "reply"}, {"id", id}, {"ok", false}, {"error", error}}); });
 }
 
 void Connection::handleStdoutLine(const std::string& line) {
@@ -615,7 +627,7 @@ void Connection::handleStdoutLine(const std::string& line) {
                 pending_.erase(it);
             }
         }
-        if (cb) cb(msg);
+        if (cb) safeCall([&] { cb(msg); });
     } else if (type == "pty_output") {
         std::function<void(std::string)> cb;
         {
@@ -623,7 +635,7 @@ void Connection::handleStdoutLine(const std::string& line) {
             const auto it = sessions_.find(msg.value("session", std::int64_t{-1}));
             if (it != sessions_.end()) cb = it->second.onOutput;
         }
-        if (cb) cb(base64Decode(msg.value("data", "")));
+        if (cb) safeCall([&] { cb(base64Decode(msg.value("data", ""))); });
     } else if (type == "pty_exit") {
         PtyHandlers h;
         {
@@ -633,7 +645,7 @@ void Connection::handleStdoutLine(const std::string& line) {
             h = std::move(it->second);
             sessions_.erase(it);
         }
-        if (h.onExit) h.onExit(msg);
+        if (h.onExit) safeCall([&] { h.onExit(msg); });
     } else if (type == "error") {
         log("agent: " + msg.value("error", line));
     } else {

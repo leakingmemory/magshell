@@ -13,7 +13,6 @@
 #include <wx/stattext.h>
 #include <wx/app.h>
 #include <wx/textctrl.h>
-#include <wx/weakref.h>
 
 #include "Connection.h"
 #include "Storage.h"
@@ -114,7 +113,7 @@ BrickCopyDialog::BrickCopyDialog(wxWindow* parent, BrickCopyPlan plan,
                                  std::function<Connection*(const std::string&)> connection)
     : wxDialog(parent, wxID_ANY, u("Copying " + plan.entry), wxDefaultPosition, wxDefaultSize,
                wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
-      plan_(std::move(plan)), connection_(std::move(connection)) {
+      plan_(std::move(plan)), connection_(std::move(connection)), alive_(std::make_shared<BrickCopyDialog*>(this)) {
     what_ = new wxStaticText(this, wxID_ANY,
                              u("From " + plan_.sourceName + plan_.entry + " (on " + plan_.sourceHost + ")\nto " +
                                plan_.destHost + ":" + plan_.mount + "/" + plan_.name));
@@ -144,11 +143,19 @@ BrickCopyDialog::BrickCopyDialog(wxWindow* parent, BrickCopyPlan plan,
 
 void BrickCopyDialog::request(const std::string& host, json req, std::function<void(const json&)> onResult) {
     Connection* conn = connection_(host);
-    // Replies come on the connection's thread; everything happens on the GUI thread.
-    wxWeakRef<BrickCopyDialog> self(this);
-    const bool sent = conn && conn->request(std::move(req), [self, onResult](const json& reply) {
-        wxTheApp->CallAfter([self, onResult, reply] {
-            if (self) onResult(reply);
+    // Replies come on the connection's thread; everything happens on the GUI
+    // thread, and only while this window is still there.
+    std::weak_ptr<BrickCopyDialog*> alive = alive_;
+    const bool sent = conn && conn->request(std::move(req), [alive, onResult](const json& reply) {
+        wxTheApp->CallAfter([alive, onResult, reply] {
+            const auto self = alive.lock();
+            if (!self) return;
+            try {
+                onResult(reply);
+            } catch (const std::exception& e) {
+                // A reply of an unexpected shape: stop the copy, don't take the program down.
+                (*self)->fail(std::string("unexpected reply: ") + e.what());
+            }
         });
     });
     if (!sent) fail(host + " is no longer connected");

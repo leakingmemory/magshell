@@ -332,6 +332,32 @@ try:
                                                                   "path": os.path.join(mount, "cancelled")}, "abort")
     check(agent["op_stream_abort"]({"stream": r["stream"]})["aborted"], "abort read")
     check(agent["_copy_streams"] == {} and os.path.isdir(os.path.join(mount, "cancelled")), "after cancel")
+
+    # Cancel while another thread is writing: an orderly error for the writer, nothing else.
+    import base64 as b64
+    import threading as th
+    for kind in ("directory", "file"):
+        w = agent["op_mount_write_open"]({"mount": mount, "name": "race-" + kind, "type": kind, "mode": "644"})
+        errors, unexpected = [], []
+        junk = b64.b64encode(b"\0" * 65536).decode()  # tar sees zero blocks: an end of archive
+
+        def writer():
+            for _ in range(200):
+                try:
+                    agent["op_stream_write"]({"stream": w["stream"], "data": junk})
+                except (KeyError, ValueError, OSError) as e:
+                    errors.append(e)
+                    return
+                except Exception as e:
+                    unexpected.append(e)
+                    return
+
+        t = th.Thread(target=writer)
+        t.start()
+        agent["op_stream_abort"]({"stream": w["stream"]})
+        t.join(30)
+        check(not t.is_alive() and not unexpected, "%s: writer ended cleanly %r" % (kind, unexpected))
+        check(w["stream"] not in agent["_copy_streams"], "%s: stream gone" % kind)
 finally:
     shutil.rmtree(base)
 

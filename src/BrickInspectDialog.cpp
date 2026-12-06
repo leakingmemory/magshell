@@ -126,7 +126,11 @@ void BrickInspectDialog::rebuild() {
         if (!r) waiting.push_back(host);
         else if (!r->first.empty()) failed.push_back(host + ": " + r->first);
         else
-            for (auto& v : parseBrickVersions(host, r->second)) versions.push_back(std::move(v));
+            try {
+                for (auto& v : parseBrickVersions(host, r->second)) versions.push_back(std::move(v));
+            } catch (const std::exception& e) {
+                failed.push_back(host + ": unexpected reply: " + e.what());
+            }
     }
     // In the volume's order when it is known.
     if (!brickOrder_.empty())

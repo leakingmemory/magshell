@@ -497,8 +497,10 @@ std::vector<BrickVersion> parseBrickVersions(const std::string& inventoryHost, c
         const json afr = b.value("afr", json::object());
         for (const auto& [client, counts] : afr.items()) {
             std::vector<std::uint32_t> c;
-            for (const auto& n : counts) c.push_back(n.get<std::uint32_t>());
-            v.afr.emplace_back(client, std::move(c));
+            if (counts.is_array())
+                for (const auto& n : counts)
+                    if (n.is_number_unsigned()) c.push_back(n.get<std::uint32_t>());
+            if (c.size() == 3) v.afr.emplace_back(client, std::move(c));
         }
         out.push_back(std::move(v));
     }
@@ -546,7 +548,10 @@ std::vector<InspectFinding> compareBrickVersions(const std::vector<BrickVersion>
     auto brickName = [&](const std::string& client) {
         const auto dash = client.rfind("-client-");
         if (dash == std::string::npos || brickOrder.empty()) return client;
-        const std::size_t i = static_cast<std::size_t>(std::stoul(client.substr(dash + 8)));
+        const std::string index = client.substr(dash + 8);
+        if (index.empty() || index.size() > 6 || index.find_first_not_of("0123456789") != std::string::npos)
+            return client;
+        const std::size_t i = static_cast<std::size_t>(std::stoul(index));
         return i < brickOrder.size() ? brickOrder[i] : client;
     };
     std::set<std::pair<std::string, std::string>> blames;  // (blamer, blamed)

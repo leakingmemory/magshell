@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,10 @@ private:
     bool reading_ = false, writing_ = false, eof_ = false, closing_ = false, over_ = false;
     std::uint64_t read_ = 0, written_ = 0;
     std::chrono::steady_clock::time_point started_;
+    // Replies arrive on the connections' threads. They hold this weakly (a
+    // std::weak_ptr is safe to copy and drop on any thread, a wxWeakRef is
+    // not) and use it on the GUI thread only while the window lives.
+    std::shared_ptr<BrickCopyDialog*> alive_;
 
     wxStaticText* what_ = nullptr;
     wxStaticText* progress_ = nullptr;

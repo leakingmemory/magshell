@@ -115,6 +115,7 @@ private:
     void sendAgent();
     void wipePassword();
     void failPending(const std::string& error);
+    void safeCall(const std::function<void()>& fn);
     void failSessions(const std::string& error);
     bool notifyAgent(const nlohmann::json& msg);  // request without a reply
 
