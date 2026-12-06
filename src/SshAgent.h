@@ -1,8 +1,10 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include <string>
 #include <sys/types.h>
+#include <vector>
 
 namespace magshell {
 
@@ -17,6 +19,37 @@ struct AgentStatus {
 // an agent counts as unreachable.
 AgentStatus probeAgent(const std::string& socketPath,
                        std::chrono::milliseconds timeout = std::chrono::seconds(2));
+
+struct AgentIdentity {
+    std::string blob;  // the public key, wire format
+    std::string comment;
+};
+// The identities the agent holds, or nullopt (with `error`) if it can't be asked.
+std::optional<std::vector<AgentIdentity>> listAgentIdentities(
+    const std::string& socketPath, std::string* error = nullptr,
+    std::chrono::milliseconds timeout = std::chrono::seconds(2));
+
+// What can be learned about a private key file without its passphrase.
+struct PrivateKeyInfo {
+    std::string format;      // "openssh", "pem" (legacy RSA/EC/DSA) or "pkcs8"
+    bool encrypted = false;  // needs a passphrase
+    std::string publicBlob;  // wire-format public key, if the file reveals it (OpenSSH format does)
+};
+// Recognises a private key from the file's text; nullopt if it isn't one.
+std::optional<PrivateKeyInfo> inspectPrivateKey(const std::string& text);
+// The key type named inside a wire-format public key ("ssh-ed25519", ...).
+std::string keyBlobType(const std::string& blob);
+
+// A private key file found in a directory (normally ~/.ssh).
+struct LocalPrivateKey {
+    std::string path;
+    std::string name;        // file name
+    PrivateKeyInfo info;
+    std::string publicBlob;  // from the file itself or its .pub; empty if unknown
+    std::string comment;     // from the .pub, if there is one
+};
+// The private keys in `dir`, sorted by name. Unreadable and non-key files are skipped.
+std::vector<LocalPrivateKey> scanPrivateKeys(const std::string& dir);
 
 // An ssh-agent of our own, for when the session has none. It runs in the
 // foreground (-D) as our child with its socket in a private directory, dies

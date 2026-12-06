@@ -1,10 +1,17 @@
 #include "SshAgent.h"
 
+#include "AuthorizedKeys.h"
+
+#include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -50,7 +57,155 @@ std::uint32_t be32(const unsigned char* p) {
     return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3];
 }
 
+// Reads an SSH wire-format string at `pos`.
+bool wireString(const std::string& data, std::size_t& pos, std::string* out) {
+    if (pos + 4 > data.size()) return false;
+    const std::uint32_t n = be32(reinterpret_cast<const unsigned char*>(data.data()) + pos);
+    pos += 4;
+    if (n > data.size() - pos) return false;
+    if (out) *out = data.substr(pos, n);
+    pos += n;
+    return true;
+}
+
 }  // namespace
+
+std::string keyBlobType(const std::string& blob) {
+    std::size_t pos = 0;
+    std::string type;
+    return wireString(blob, pos, &type) ? type : std::string();
+}
+
+std::optional<std::vector<AgentIdentity>> listAgentIdentities(const std::string& socketPath, std::string* error,
+                                                              std::chrono::milliseconds timeout) {
+    auto fail = [&](std::string msg) -> std::optional<std::vector<AgentIdentity>> {
+        if (error) *error = std::move(msg);
+        return std::nullopt;
+    };
+    if (socketPath.empty()) return fail("SSH_AUTH_SOCK is not set");
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (socketPath.size() >= sizeof addr.sun_path) return fail("socket path too long");
+    std::memcpy(addr.sun_path, socketPath.c_str(), socketPath.size() + 1);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return fail(std::string("socket: ") + std::strerror(errno));
+    const auto deadline = Clock::now() + timeout;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+        const std::string err = socketPath + ": " + std::strerror(errno);
+        close(fd);
+        return fail(err);
+    }
+    const unsigned char request[] = {0, 0, 0, 1, kRequestIdentities};
+    unsigned char header[4];
+    if (send(fd, request, sizeof request, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof request) ||
+        !readFully(fd, header, sizeof header, deadline)) {
+        close(fd);
+        return fail("no answer from the agent");
+    }
+    const std::uint32_t length = be32(header);
+    if (length < 5 || length > 1024 * 1024) {
+        close(fd);
+        return fail("not an ssh agent");
+    }
+    std::string body(length, '\0');
+    const bool ok = readFully(fd, reinterpret_cast<unsigned char*>(body.data()), length, deadline);
+    close(fd);
+    if (!ok || static_cast<unsigned char>(body[0]) != kIdentitiesAnswer) return fail("not an ssh agent");
+
+    const std::uint32_t count = be32(reinterpret_cast<const unsigned char*>(body.data()) + 1);
+    std::vector<AgentIdentity> ids;
+    std::size_t pos = 5;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        AgentIdentity id;
+        if (!wireString(body, pos, &id.blob) || !wireString(body, pos, &id.comment))
+            return fail("malformed answer from the agent");
+        ids.push_back(std::move(id));
+    }
+    return ids;
+}
+
+std::optional<PrivateKeyInfo> inspectPrivateKey(const std::string& text) {
+    // The PEM armour: "-----BEGIN <label>-----" ... "-----END <label>-----"
+    const auto begin = text.find("-----BEGIN ");
+    if (begin == std::string::npos) return std::nullopt;
+    const auto labelEnd = text.find("-----", begin + 11);
+    if (labelEnd == std::string::npos) return std::nullopt;
+    const std::string label = text.substr(begin + 11, labelEnd - begin - 11);
+    const auto bodyStart = text.find('\n', labelEnd);
+    const auto end = text.find("-----END " + label + "-----");
+    if (bodyStart == std::string::npos || end == std::string::npos || end < bodyStart) return std::nullopt;
+    const std::string body = text.substr(bodyStart + 1, end - bodyStart - 1);
+
+    PrivateKeyInfo info;
+    if (label == "OPENSSH PRIVATE KEY") {
+        info.format = "openssh";
+        std::string b64;
+        for (const char c : body)
+            if (c != '\n' && c != '\r' && c != ' ' && c != '\t') b64 += c;
+        const auto raw = base64DecodeStrict(b64);
+        static const std::string magic("openssh-key-v1\0", 15);
+        if (!raw || raw->compare(0, magic.size(), magic) != 0) return std::nullopt;
+        // cipher, kdf, kdf options, key count, then the public keys in the clear.
+        std::size_t pos = magic.size();
+        std::string cipher;
+        if (!wireString(*raw, pos, &cipher) || !wireString(*raw, pos, nullptr) || !wireString(*raw, pos, nullptr) ||
+            pos + 4 > raw->size())
+            return std::nullopt;
+        const std::uint32_t keys = be32(reinterpret_cast<const unsigned char*>(raw->data()) + pos);
+        pos += 4;
+        if (keys >= 1 && !wireString(*raw, pos, &info.publicBlob)) return std::nullopt;
+        info.encrypted = cipher != "none";
+        return info;
+    }
+    if (label == "RSA PRIVATE KEY" || label == "EC PRIVATE KEY" || label == "DSA PRIVATE KEY") {
+        info.format = "pem";
+        info.encrypted = body.find("Proc-Type: 4,ENCRYPTED") != std::string::npos;
+        return info;
+    }
+    if (label == "PRIVATE KEY" || label == "ENCRYPTED PRIVATE KEY") {
+        info.format = "pkcs8";
+        info.encrypted = label == "ENCRYPTED PRIVATE KEY";
+        return info;
+    }
+    return std::nullopt;
+}
+
+std::vector<LocalPrivateKey> scanPrivateKeys(const std::string& dir) {
+    namespace fs = std::filesystem;
+    auto readSmall = [](const fs::path& p, std::string& out) {
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec) || fs::file_size(p, ec) > 64 * 1024 || ec) return false;
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return false;
+        out.assign(std::istreambuf_iterator<char>(in), {});
+        return true;
+    };
+    std::vector<LocalPrivateKey> keys;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const fs::path p = entry.path();
+        if (p.extension() == ".pub") continue;
+        std::string text;
+        if (!readSmall(p, text)) continue;
+        auto info = inspectPrivateKey(text);
+        if (!info) continue;
+        LocalPrivateKey k;
+        k.path = p.string();
+        k.name = p.filename().string();
+        k.info = *info;
+        k.publicBlob = info->publicBlob;
+        std::string pubText;
+        if (readSmall(p.string() + ".pub", pubText)) {
+            if (auto pub = parseAuthorizedKeyLine(pubText.substr(0, pubText.find('\n')))) {
+                if (k.publicBlob.empty()) k.publicBlob = pub->material;
+                if (pub->material == k.publicBlob) k.comment = pub->comment;
+            }
+        }
+        keys.push_back(std::move(k));
+    }
+    std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    return keys;
+}
 
 AgentStatus probeAgent(const std::string& socketPath, std::chrono::milliseconds timeout) {
     AgentStatus st;

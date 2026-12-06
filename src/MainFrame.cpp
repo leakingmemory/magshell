@@ -26,6 +26,7 @@
 #include <wx/textdlg.h>
 
 #include "AppIcon.h"
+#include "AgentKeysDialog.h"
 #include "SshAgent.h"
 #include "InventoryDialogs.h"
 #include "KeysDialog.h"
@@ -57,7 +58,6 @@ enum {
     ID_AddHost,
     ID_SaveInventory,
     ID_AgentAddKeys,
-    ID_AgentAddFile,
     ID_AgentList,
 };
 
@@ -172,9 +172,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     keysMenu->Append(ID_AddKey, "&Add Key...",
                      "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
     keysMenu->AppendSeparator();
-    keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent",
-                     "Load your default keys (~/.ssh/id_*) into ssh-agent, asking for passphrases");
-    keysMenu->Append(ID_AgentAddFile, "Add Key &File to Agent...", "Load a private key file into ssh-agent");
+    keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent...",
+                     "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
     keysMenu->Append(ID_AgentList, "List Keys in Agen&t", "Show the keys ssh-agent holds in the log");
     keysMenu->AppendSeparator();
     keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
@@ -232,12 +231,18 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     Bind(wxEVT_MENU, &MainFrame::onOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({}, "default keys"); }, ID_AgentAddKeys);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-        wxFileDialog dlg(this, "Add a private key to ssh-agent", wxGetHomeDir() + "/.ssh", "",
-                         "All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
-        if (dlg.ShowModal() == wxID_OK) runSshAdd({dlg.GetPath().utf8_string()}, dlg.GetFilename());
-    }, ID_AgentAddFile);
+        const std::string sshDir = (wxGetHomeDir() + "/.ssh").utf8_string();
+        const char* sock = std::getenv("SSH_AUTH_SOCK");
+        std::string agentError;
+        auto agentKeys = listAgentIdentities(sock ? sock : "", &agentError);
+        AgentKeysDialog dlg(this, sshDir, scanPrivateKeys(sshDir), std::move(agentKeys), agentError);
+        if (dlg.ShowModal() != wxID_OK) return;
+        const auto paths = dlg.selectedPaths();
+        if (paths.empty()) return;
+        runSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
+                                           : wxString::Format("%zu keys", paths.size()));
+    }, ID_AgentAddKeys);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-l"}, "list"); }, ID_AgentList);
     Bind(wxEVT_END_PROCESS, &MainFrame::onSshAddEnded, this);
     Bind(wxEVT_MENU, &MainFrame::onAddGroup, this, ID_AddGroup);
