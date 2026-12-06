@@ -396,8 +396,16 @@ bool ChildProcess::start(const Options& options, std::string* error) {
     for (auto& e : envStrings) envp.push_back(e.data());
     envp.push_back(nullptr);
 
+    // Its own process group, so stopping it also stops what it started (a
+    // local bootstrap's su, say) rather than leaving that holding our pipes.
+    posix_spawnattr_t attrs;
+    posix_spawnattr_init(&attrs);
+    posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attrs, 0);
+
     pid_t pid = -1;
-    const int rc = posix_spawnp(&pid, args[0], &actions, nullptr, args.data(), envp.data());
+    const int rc = posix_spawnp(&pid, args[0], &actions, &attrs, args.data(), envp.data());
+    posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
     // The child's ends belong to the child now.
     for (int fd : {in[0], out[1], err[1]})
@@ -470,11 +478,11 @@ std::vector<ChildProcess::Output> ChildProcess::read(std::chrono::milliseconds t
 bool ChildProcess::outputOpen() const { return impl_->outFd >= 0 || impl_->errFd >= 0; }
 
 void ChildProcess::terminate() {
-    if (impl_->pid > 0 && !impl_->waited) ::kill(impl_->pid, SIGTERM);
+    if (impl_->pid > 0 && !impl_->waited && ::kill(-impl_->pid, SIGTERM) != 0) ::kill(impl_->pid, SIGTERM);
 }
 
 void ChildProcess::kill() {
-    if (impl_->pid > 0 && !impl_->waited) ::kill(impl_->pid, SIGKILL);
+    if (impl_->pid > 0 && !impl_->waited && ::kill(-impl_->pid, SIGKILL) != 0) ::kill(impl_->pid, SIGKILL);
 }
 
 int ChildProcess::wait() {

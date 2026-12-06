@@ -44,6 +44,8 @@ public:
     std::vector<Output> read(std::chrono::milliseconds timeout);
     bool outputOpen() const;  // stdout or stderr not at end of file yet
 
+    // Both stop the child and anything it started: on POSIX it runs in its own
+    // process group, which is signalled; on Windows, kill-on-close job objects.
     void terminate();  // asks it to stop (SIGTERM; on Windows the same as kill)
     void kill();       // forces it to stop. Both are thread-safe.
     // Waits for the child to exit; returns an exit description usable with
