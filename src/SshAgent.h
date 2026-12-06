@@ -136,6 +136,11 @@ private:
 // own path can't be found.
 std::map<std::string, std::string> askpassEnvironment();
 
+// PKCS#11 modules (smart cards, YubiKey PIV, TPM2) that `ssh-add -s` can load,
+// found in the usual library directories under `root` ("" for the real
+// system): */pkcs11/*.so and a few well-known module names. Sorted, no duplicates.
+std::vector<std::string> findPkcs11Providers(const std::string& root = {});
+
 // Where our agent's socket directory goes: $XDG_RUNTIME_DIR, else $TMPDIR, else /tmp.
 std::string agentBaseDir();
 

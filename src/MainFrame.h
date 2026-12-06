@@ -107,6 +107,8 @@ private:
     void runSshAdd(const std::vector<std::string>& args, const wxString& what);
     void onSshAddEnded(wxProcessEvent& event);
     void openAgentKeysDialog();
+    // Asks for a PKCS#11 module and runs ssh-add -s (add) or -e (remove) with it.
+    void choosePkcs11Provider(bool add);
     void onStartPrivateAgent(wxCommandEvent&);
     void onReturnToSessionAgent(wxCommandEvent&);
     std::unique_ptr<AgentSession> agent_;

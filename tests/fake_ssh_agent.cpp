@@ -1,10 +1,14 @@
-// Stand-in for `ssh-agent -D -a SOCKET` in ssh_agent_test. Holds
-// FAKE_AGENT_KEYS (default 0) made-up ed25519 identities (plus FAKE_AGENT_HEX
-// ones), serves connections concurrently, answers SSH2_AGENTC_SIGN_REQUEST
-// after FAKE_AGENT_SIGN_MS with a "signature" naming how many signing
-// requests were in progress at once, lists identities for
-// SSH_AGENTC_REQUEST_IDENTITIES, keeps the public part of identities added
-// with SSH_AGENTC_ADD_IDENTITY, and removes its socket on SIGTERM.
+// Stand-in for `ssh-agent -D -a SOCKET` in the tests. It
+//  - holds FAKE_AGENT_KEYS (default 0) made-up ed25519 identities, plus the
+//    public keys in FAKE_AGENT_HEX, and lists them;
+//  - keeps the public part of identities added with SSH_AGENTC_ADD_IDENTITY;
+//  - accepts PKCS#11 providers (SSH_AGENTC_ADD_SMARTCARD_KEY, PIN checked
+//    against FAKE_AGENT_PIN if set) as an identity commented card:<provider>,
+//    and removes them again;
+//  - answers signing requests after FAKE_AGENT_SIGN_MS with a "signature"
+//    naming how many were in progress at once (connections are concurrent);
+//  - reports FAKE_AGENT_REPORT_ENV's value as an identity comment;
+//  - removes its socket on SIGTERM.
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -77,6 +81,22 @@ static void serve(int c) {
             const int peak = std::max(now, g_signing.load());
             --g_signing;
             reply = std::string(1, char(14)) + wire("concurrent=" + std::to_string(peak));
+        } else if (msg[0] == 20 || msg[0] == 26 || msg[0] == 21) {  // ADD/REMOVE_SMARTCARD_KEY: reader, pin
+            std::size_t pos = 1;
+            std::string reader, pin;
+            const char* want = std::getenv("FAKE_AGENT_PIN");
+            if (!take(msg, pos, reader) || !take(msg, pos, pin) || (msg[0] != 21 && want && pin != want)) {
+                reply = std::string(1, char(5));
+            } else {
+                std::lock_guard lock(g_mutex);
+                const std::string comment = "card:" + reader;
+                if (msg[0] == 21) {
+                    std::erase_if(g_ids, [&](const auto& id) { return id.second == comment; });
+                } else {
+                    g_ids.emplace_back(wire("ssh-rsa") + wire("card-key"), comment);
+                }
+                reply = std::string(1, char(6));
+            }
         } else if (msg[0] == 17 || msg[0] == 25) {  // ADD_IDENTITY: type, then key fields
             std::size_t pos = 1;
             std::string type, pub, priv, comment;

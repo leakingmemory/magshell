@@ -228,6 +228,31 @@ std::map<std::string, std::string> askpassEnvironment() {
             {"MAGSHELL_ASKPASS", "1"}};
 }
 
+std::vector<std::string> findPkcs11Providers(const std::string& root) {
+    namespace fs = std::filesystem;
+    static const char* const libDirs[] = {"/usr/lib64", "/usr/lib", "/usr/local/lib64", "/usr/local/lib",
+                                          "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu"};
+    static const char* const wellKnown[] = {"opensc-pkcs11.so", "libykcs11.so", "libykcs11.so.2",
+                                            "libtpm2_pkcs11.so", "p11-kit-proxy.so"};
+    std::vector<std::string> found;
+    std::error_code ec;
+    auto add = [&](const fs::path& p) {
+        if (!fs::is_regular_file(p, ec) && !fs::is_symlink(p, ec)) return;
+        // Report the path as it is on the system, not under the test root.
+        std::string s = p.string();
+        if (!root.empty() && s.rfind(root, 0) == 0) s = s.substr(root.size());
+        if (std::find(found.begin(), found.end(), s) == found.end()) found.push_back(s);
+    };
+    for (const char* dir : libDirs) {
+        const fs::path base = fs::path(root + dir);
+        for (const auto& entry : fs::directory_iterator(base / "pkcs11", ec))
+            if (entry.path().extension() == ".so") add(entry.path());
+        for (const char* name : wellKnown) add(base / name);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+}
+
 std::string agentBaseDir() {
     for (const char* var : {"XDG_RUNTIME_DIR", "TMPDIR"}) {
         const char* v = std::getenv(var);
@@ -364,7 +389,7 @@ std::string AgentSession::ensure() {
         std::string error;
         if (!startPrivate(&error)) return "no agent is running (" + st.error + ") and starting one failed: " + error;
         note = "no agent was running (" + st.error + ")\n" +
-               "started one for as long as magshell runs; add keys with Keys > Add Keys to Agent";
+               "started one for as long as magshell runs; add keys with Agent > Add Keys";
     }
     if (serialize_) {
         auto proxy = std::make_unique<AgentProxy>();

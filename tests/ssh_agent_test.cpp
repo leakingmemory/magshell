@@ -148,6 +148,22 @@ int main(int, char** argv0) {
     fs::remove_all(base);
     fs::create_directories(base);
 
+    // Finding PKCS#11 providers
+    {
+        const fs::path root = base / "sysroot";
+        fs::create_directories(root / "usr/lib64/pkcs11");
+        fs::create_directories(root / "usr/lib/x86_64-linux-gnu/pkcs11");
+        std::ofstream(root / "usr/lib64/pkcs11/libtpm2_pkcs11.so") << "";
+        std::ofstream(root / "usr/lib64/pkcs11/README") << "";
+        std::ofstream(root / "usr/lib64/opensc-pkcs11.so") << "";
+        std::ofstream(root / "usr/lib/x86_64-linux-gnu/pkcs11/p11-kit-trust.so") << "";
+        std::ofstream(root / "usr/lib64/libssl.so") << "";
+        const auto found = findPkcs11Providers(root.string());
+        CHECK((found == std::vector<std::string>{"/usr/lib/x86_64-linux-gnu/pkcs11/p11-kit-trust.so",
+                                                 "/usr/lib64/opensc-pkcs11.so",
+                                                 "/usr/lib64/pkcs11/libtpm2_pkcs11.so"}));
+        fs::remove_all(root);
+    }
     // Nothing there, or nothing set
     {
         CHECK(!probeAgent("").reachable);

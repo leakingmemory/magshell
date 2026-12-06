@@ -8,6 +8,7 @@
 #include <wx/iconbndl.h>
 #include <wx/datetime.h>
 #include <wx/aui/auibook.h>
+#include <wx/config.h>
 #include <wx/filedlg.h>
 #include <wx/imaglist.h>
 #include <wx/listctrl.h>
@@ -28,6 +29,7 @@
 #include "AppIcon.h"
 #include "AgentKeysDialog.h"
 #include "KeyScan.h"
+#include "Pkcs11Dialog.h"
 #include "SshAgent.h"
 #include "InventoryDialogs.h"
 #include "KeysDialog.h"
@@ -62,6 +64,8 @@ enum {
     ID_AgentList,
     ID_AgentPrivate,
     ID_AgentSecurityKey,
+    ID_AgentPkcs11Add,
+    ID_AgentPkcs11Remove,
     ID_AgentSession,
 };
 
@@ -177,20 +181,27 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     keysMenu->Append(ID_AddKey, "&Add Key...",
                      "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
     keysMenu->AppendSeparator();
-    keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent...",
-                     "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
-    keysMenu->Append(ID_AgentSecurityKey, "Load Keys from Security &Key",
-                     "Load the resident keys on a FIDO security key (e.g. a YubiKey) into ssh-agent; "
-                     "asks for the key's PIN");
-    keysMenu->Append(ID_AgentList, "List Keys in Agen&t", "Show the keys ssh-agent holds in the log");
-    keysMenu->Append(ID_AgentPrivate, "Start a &Private Agent...",
-                     "Use a new, empty ssh-agent of magshell's own instead of the session's");
-    keysMenu->Append(ID_AgentSession, "Return to the Session's Agent",
-                     "Stop magshell's private agent and use the session's agent again");
-    keysMenu->AppendSeparator();
     keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
                      "Check that the selected connected hosts use a post-quantum key exchange and "
                      "offer no ciphers or MACs with known flaws");
+
+    // ssh-agent: what it holds, and which agent magshell's connections use.
+    auto* agentMenu = new wxMenu;
+    agentMenu->Append(ID_AgentAddKeys, "&Add Keys...",
+                     "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
+    agentMenu->Append(ID_AgentSecurityKey, "Load Keys from &Security Key",
+                     "Load the resident keys on a FIDO security key (e.g. a YubiKey) into ssh-agent; "
+                     "asks for the key's PIN");
+    agentMenu->Append(ID_AgentPkcs11Add, "Add PKCS#&11 Provider...",
+                     "Load the keys of a smart card, YubiKey PIV or TPM PKCS#11 module into ssh-agent (ssh-add -s)");
+    agentMenu->Append(ID_AgentPkcs11Remove, "&Remove PKCS#11 Provider...",
+                     "Make ssh-agent forget a PKCS#11 module's keys (ssh-add -e)");
+    agentMenu->Append(ID_AgentList, "&List Keys", "Show the keys ssh-agent holds in the log");
+    agentMenu->AppendSeparator();
+    agentMenu->Append(ID_AgentPrivate, "Start a &Private Agent...",
+                     "Use a new, empty ssh-agent of magshell's own instead of the session's");
+    agentMenu->Append(ID_AgentSession, "Return to the S&ession's Agent",
+                     "Stop magshell's private agent and use the session's agent again");
 
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
@@ -199,6 +210,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     menuBar->Append(fileMenu, "&File");
     menuBar->Append(hostMenu, "&Host");
     menuBar->Append(keysMenu, "&Keys");
+    menuBar->Append(agentMenu, "&Agent");
     menuBar->Append(helpMenu, "&Help");
     SetMenuBar(menuBar);
     CreateStatusBar();
@@ -245,6 +257,8 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAgentKeysDialog(); }, ID_AgentAddKeys);
     Bind(wxEVT_MENU, &MainFrame::onStartPrivateAgent, this, ID_AgentPrivate);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { choosePkcs11Provider(true); }, ID_AgentPkcs11Add);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { choosePkcs11Provider(false); }, ID_AgentPkcs11Remove);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-K"}, "keys from the security key"); }, ID_AgentSecurityKey);
     Bind(wxEVT_MENU, &MainFrame::onReturnToSessionAgent, this, ID_AgentSession);
     Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && !agent_->usingPrivate()); },
@@ -1098,7 +1112,7 @@ void MainFrame::runSshAdd(const std::vector<std::string>& args, const wxString& 
     }
     process->CloseOutput();  // no stdin: ssh-add must use the askpass
     sshAdds_[pid] = {process, what, list};
-    if (!list) appendLog("ssh-agent", "adding " + what + "...");
+    if (!list) appendLog("ssh-agent", (args.front() == "-e" ? "removing " : "adding ") + what + "...");
 }
 
 void MainFrame::openAgentKeysDialog() {
@@ -1116,6 +1130,21 @@ void MainFrame::openAgentKeysDialog() {
     if (paths.empty()) return;
     runSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
                                        : wxString::Format("%zu keys", paths.size()));
+}
+
+void MainFrame::choosePkcs11Provider(bool add) {
+    // The last provider used is remembered (in magshell's config file).
+    wxConfigBase* config = wxConfigBase::Get();
+    const std::string last = config ? config->Read("/agent/pkcs11Provider", "").utf8_string() : std::string();
+    Pkcs11Dialog dlg(this, add, findPkcs11Providers(), last);
+    if (dlg.ShowModal() != wxID_OK) return;
+    const std::string provider = dlg.provider();
+    if (provider.empty()) return;
+    if (config) {
+        config->Write("/agent/pkcs11Provider", wxString::FromUTF8(provider));
+        config->Flush();
+    }
+    runSshAdd({add ? "-s" : "-e", provider}, wxString::FromUTF8(provider));
 }
 
 void MainFrame::onStartPrivateAgent(wxCommandEvent&) {

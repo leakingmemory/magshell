@@ -51,7 +51,7 @@ include(${wxWidgets_USE_FILE})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
 
-add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp)
+add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(magshell magshell-keys)
