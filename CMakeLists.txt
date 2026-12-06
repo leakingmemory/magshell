@@ -29,7 +29,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp)
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -43,7 +43,7 @@ include(${wxWidgets_USE_FILE})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
 
-add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp)
+add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
@@ -74,6 +74,10 @@ if(BUILD_TESTING)
     add_executable(inventory_test tests/inventory_test.cpp)
     target_link_libraries(inventory_test PRIVATE magshell_core)
     add_test(NAME inventory_test COMMAND inventory_test)
+
+    add_executable(inventory_editor_test tests/inventory_editor_test.cpp)
+    target_link_libraries(inventory_editor_test PRIVATE magshell_core)
+    add_test(NAME inventory_editor_test COMMAND inventory_editor_test)
 
     add_executable(authorized_keys_test tests/authorized_keys_test.cpp)
     target_link_libraries(authorized_keys_test PRIVATE magshell_core)

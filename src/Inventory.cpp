@@ -29,6 +29,13 @@ std::string unquote(const std::string& s) {
     return s;
 }
 
+bool isYamlOrJson(const fs::path& p) {
+    const std::string ext = p.extension().string();
+    return ext == ".yml" || ext == ".yaml" || ext == ".json";
+}
+
+}  // namespace
+
 bool isIgnoredInventoryFile(const fs::path& p) {
     const std::string name = p.filename().string();
     if (name.empty() || name[0] == '.' || name.back() == '~') return true;
@@ -36,13 +43,6 @@ bool isIgnoredInventoryFile(const fs::path& p) {
                                                      ".pyc", ".pyo", ".swp", ".bak"};
     return ignoredExt.count(p.extension().string()) > 0;
 }
-
-bool isYamlOrJson(const fs::path& p) {
-    const std::string ext = p.extension().string();
-    return ext == ".yml" || ext == ".yaml" || ext == ".json";
-}
-
-}  // namespace
 
 std::vector<std::string> splitArgs(const std::string& line) {
     std::vector<std::string> out;

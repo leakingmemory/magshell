@@ -1,5 +1,7 @@
 #include "MainFrame.h"
 
+#include <functional>
+
 #include <wx/aboutdlg.h>
 #include <wx/artprov.h>
 #include <wx/bmpbndl.h>
@@ -20,6 +22,7 @@
 #include <wx/textdlg.h>
 
 #include "AppIcon.h"
+#include "InventoryDialogs.h"
 #include "KeysDialog.h"
 #include "SshAudit.h"
 #include "SshAuditDialog.h"
@@ -45,6 +48,9 @@ enum {
     ID_AddKey,
     ID_PrevHost,
     ID_AuditSsh,
+    ID_AddGroup,
+    ID_AddHost,
+    ID_SaveInventory,
 };
 
 // The application icon at the sizes window managers ask for.
@@ -129,6 +135,10 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     fileMenu->Append(wxID_OPEN, "&Open Inventory...\tCtrl+Shift+O");
     fileMenu->Append(wxID_REFRESH, "&Reload Inventory\tCtrl+Shift+R");
     fileMenu->AppendSeparator();
+    fileMenu->Append(ID_AddGroup, "Add &Group...", "Add a group to the inventory");
+    fileMenu->Append(ID_AddHost, "Add &Host...", "Add a host to the inventory");
+    fileMenu->Append(ID_SaveInventory, "&Save Inventory", "Write the added groups and hosts to the inventory file");
+    fileMenu->AppendSeparator();
     fileMenu->Append(wxID_EXIT);
 
     auto* hostMenu = new wxMenu;
@@ -209,6 +219,17 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     Bind(wxEVT_MENU, &MainFrame::onOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
+    Bind(wxEVT_MENU, &MainFrame::onAddGroup, this, ID_AddGroup);
+    Bind(wxEVT_MENU, &MainFrame::onAddHost, this, ID_AddHost);
+    Bind(wxEVT_MENU, &MainFrame::onSaveInventory, this, ID_SaveInventory);
+    Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(editor_.modified()); }, ID_SaveInventory);
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
+        if (e.CanVeto() && !settleUnsavedInventory("quitting")) {
+            e.Veto();
+            return;
+        }
+        e.Skip();
+    });
     Bind(wxEVT_MENU, &MainFrame::onQuit, this, wxID_EXIT);
     Bind(wxEVT_MENU, &MainFrame::onAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
@@ -245,23 +266,140 @@ MainFrame::~MainFrame() {
 // ---------------------------------------------------------------- inventory
 
 void MainFrame::loadInventory() {
-    inventory_ = Inventory{};
-    const bool ok = inventory_.load(inventoryPath_);
+    const bool ok = editor_.load(inventoryPath_);
+    inventory_ = editor_.inventory();
     populateTree();
-
-    const wxString path = wxString::FromUTF8(inventoryPath_.string());
-    SetTitle(wxString::FromUTF8("magshell — ") + path);
+    updateTitle();
     updateStatusText();
 
-    if (!inventory_.warnings().empty()) {
+    std::vector<std::string> warnings = editor_.warnings();
+    for (const auto& w : inventory_.warnings()) warnings.push_back(w);
+    if (!warnings.empty()) {
         wxString msg;
-        for (const auto& w : inventory_.warnings()) msg += wxString::FromUTF8(w) + "\n";
+        for (const auto& w : warnings) msg += wxString::FromUTF8(w) + "\n";
         if (ok)
             wxLogWarning("%s", msg);
         else
             wxMessageBox("Could not load inventory:\n\n" + msg, "magshell",
                          wxOK | wxICON_ERROR, this);
     }
+}
+
+void MainFrame::updateTitle() {
+    const wxString path = wxString::FromUTF8(inventoryPath_.string());
+    SetTitle((editor_.modified() ? "*" : "") + wxString::FromUTF8("magshell — ") + path);
+}
+
+void MainFrame::inventoryEdited(const std::string& group, const std::string& host) {
+    inventory_ = editor_.inventory();
+    populateTree();
+    updateTitle();
+    updateStatusText();
+
+    // Select what was added: the host under that group, or the group itself.
+    std::function<wxTreeItemId(const wxTreeItemId&)> find = [&](const wxTreeItemId& parent) -> wxTreeItemId {
+        wxTreeItemIdValue cookie;
+        for (auto c = tree_->GetFirstChild(parent, cookie); c.IsOk(); c = tree_->GetNextChild(parent, cookie)) {
+            const auto* d = dynamic_cast<ItemData*>(tree_->GetItemData(c));
+            if (d && !d->isHost && d->name == group) {
+                if (host.empty()) return c;
+                wxTreeItemIdValue hc;
+                for (auto h = tree_->GetFirstChild(c, hc); h.IsOk(); h = tree_->GetNextChild(c, hc)) {
+                    const auto* hd = dynamic_cast<ItemData*>(tree_->GetItemData(h));
+                    if (hd && hd->isHost && hd->name == host) return h;
+                }
+            }
+            if (const wxTreeItemId f = find(c); f.IsOk()) return f;
+        }
+        return {};
+    };
+    if (const wxTreeItemId item = find(tree_->GetRootItem()); item.IsOk()) {
+        tree_->EnsureVisible(item);
+        tree_->SelectItem(item);
+    }
+}
+
+bool MainFrame::settleUnsavedInventory(const wxString& action) {
+    if (!editor_.modified()) return true;
+    const int answer = wxMessageBox("The inventory has unsaved changes. Save them before " + action + "?",
+                                    "Unsaved Inventory", wxYES_NO | wxCANCEL | wxICON_QUESTION, this);
+    if (answer == wxCANCEL) return false;
+    if (answer == wxNO) return true;
+    if (const std::string err = editor_.save(); !err.empty()) {
+        wxMessageBox("Could not save the inventory:\n\n" + wxString::FromUTF8(err), "Save Inventory",
+                     wxOK | wxICON_ERROR, this);
+        return false;
+    }
+    appendLog("inventory", "saved " + wxString::FromUTF8(inventoryPath_.string()));
+    updateTitle();
+    return true;
+}
+
+std::string MainFrame::selectedGroup() const {
+    wxTreeItemId item = tree_->GetSelection();
+    while (item.IsOk() && item != tree_->GetRootItem()) {
+        if (const auto* d = dynamic_cast<ItemData*>(tree_->GetItemData(item)); d && !d->isHost)
+            return d->name == "ungrouped" ? std::string() : d->name;
+        item = tree_->GetItemParent(item);
+    }
+    return {};
+}
+
+void MainFrame::onAddGroup(wxCommandEvent&) {
+    AddGroupDialog dlg(this, inventory_.groupNames(), selectedGroup(),
+                       [this](const std::string& name, const std::string& parent) {
+                           InventoryEditor trial = editor_;
+                           InventoryCheck c;
+                           c.error = trial.addGroup(name, parent);
+                           c.where = parent.empty() ? "Adds the section [" + name + "]."
+                                                    : "Adds " + name + " to [" + parent + ":children].";
+                           return c;
+                       });
+    if (dlg.ShowModal() != wxID_OK) return;
+    if (const std::string err = editor_.addGroup(dlg.name(), dlg.parentGroup()); !err.empty()) {
+        wxMessageBox(wxString::FromUTF8(err), "Add Group", wxOK | wxICON_ERROR, this);
+        return;
+    }
+    appendLog("inventory", "added group " + wxString::FromUTF8(dlg.name()) +
+                               (dlg.parentGroup().empty() ? wxString() : " in " + wxString::FromUTF8(dlg.parentGroup())) +
+                               " (not saved yet)");
+    inventoryEdited(dlg.name());
+}
+
+void MainFrame::onAddHost(wxCommandEvent&) {
+    AddHostDialog dlg(this, inventory_.groupNames(), selectedGroup(),
+                      [this](const std::string& name, const std::string& group, const VarMap& vars) {
+                          InventoryEditor trial = editor_;
+                          InventoryCheck c;
+                          c.error = trial.addHost(name, group, vars);
+                          const auto hosts = Inventory::expandHostPattern(name);
+                          c.where = "Adds to [" + (group.empty() ? std::string("ungrouped") : group) + "]:  " +
+                                    InventoryEditor::hostLine(name, vars);
+                          if (hosts.size() > 1)
+                              c.where += "\n(" + std::to_string(hosts.size()) + " hosts: " + hosts.front() +
+                                         " ... " + hosts.back() + ")";
+                          return c;
+                      });
+    if (dlg.ShowModal() != wxID_OK) return;
+    if (const std::string err = editor_.addHost(dlg.name(), dlg.group(), dlg.vars()); !err.empty()) {
+        wxMessageBox(wxString::FromUTF8(err), "Add Host", wxOK | wxICON_ERROR, this);
+        return;
+    }
+    const std::string group = dlg.group().empty() ? "ungrouped" : dlg.group();
+    appendLog("inventory", "added host " + wxString::FromUTF8(dlg.name()) + " to " + wxString::FromUTF8(group) +
+                               " (not saved yet)");
+    const auto hosts = Inventory::expandHostPattern(dlg.name());
+    inventoryEdited(group, hosts.front());
+}
+
+void MainFrame::onSaveInventory(wxCommandEvent&) {
+    if (const std::string err = editor_.save(); !err.empty()) {
+        wxMessageBox("Could not save the inventory:\n\n" + wxString::FromUTF8(err), "Save Inventory",
+                     wxOK | wxICON_ERROR, this);
+        return;
+    }
+    appendLog("inventory", "saved " + wxString::FromUTF8(inventoryPath_.string()));
+    updateTitle();
 }
 
 void MainFrame::populateTree() {
@@ -765,14 +903,21 @@ void MainFrame::onOpen(wxCommandEvent&) {
     wxFileDialog dlg(this, "Open Ansible inventory",
                      wxString::FromUTF8(inventoryPath_.parent_path().string()), "",
                      "All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (!settleUnsavedInventory("opening another inventory")) return;
     if (dlg.ShowModal() != wxID_OK) return;
     inventoryPath_ = std::filesystem::path(dlg.GetPath().utf8_string());
     loadInventory();
 }
 
-void MainFrame::onReload(wxCommandEvent&) { loadInventory(); }
+void MainFrame::onReload(wxCommandEvent&) {
+    if (editor_.modified() &&
+        wxMessageBox("Reloading discards the groups and hosts you added but haven't saved. Reload anyway?",
+                     "Reload Inventory", wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES)
+        return;
+    loadInventory();
+}
 
-void MainFrame::onQuit(wxCommandEvent&) { Close(true); }
+void MainFrame::onQuit(wxCommandEvent&) { Close(); }  // may be vetoed over unsaved changes
 
 void MainFrame::onAbout(wxCommandEvent&) {
     wxAboutDialogInfo info;
@@ -1091,6 +1236,8 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AuditSsh, "Check SSH A&lgorithms...")->Enable(st == ConnectionState::Connected);
+        menu.AppendSeparator();
+        menu.Append(ID_AddHost, "Add &Host to This Group...");
     } else {
         menu.Append(ID_Connect, "&Connect All");
         menu.Append(ID_ConnectSuperuser, "Connect All as &Superuser...");
@@ -1102,6 +1249,10 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");
         menu.Append(ID_AuditSsh, "Check SSH A&lgorithms on Connected Hosts...");
+        menu.AppendSeparator();
+        const bool ungrouped = data && data->name == "ungrouped";
+        menu.Append(ID_AddHost, ungrouped ? "Add &Host..." : "Add &Host to Group...");
+        menu.Append(ID_AddGroup, "Add Child &Group...")->Enable(!ungrouped);
     }
     PopupMenu(&menu);
 }

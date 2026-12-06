@@ -14,6 +14,7 @@
 
 #include "Connection.h"
 #include "Inventory.h"
+#include "InventoryEditor.h"
 #include "KeysDialog.h"
 #include "SshAuditDialog.h"
 
@@ -35,6 +36,16 @@ public:
 
 private:
     void loadInventory();
+    // Re-reads the inventory from the editor's text after an edit and selects
+    // the added group (or host) in the tree.
+    void inventoryEdited(const std::string& group, const std::string& host = {});
+    void updateTitle();
+    // Asks what to do with unsaved inventory changes. False: cancelled.
+    bool settleUnsavedInventory(const wxString& action);
+    std::string selectedGroup() const;  // the selected group, or the group of the selected host
+    void onAddGroup(wxCommandEvent&);
+    void onAddHost(wxCommandEvent&);
+    void onSaveInventory(wxCommandEvent&);
     void populateTree();
     void addGroupNode(const wxTreeItemId& parent, const std::string& groupName,
                       std::set<std::string>& path);
@@ -118,6 +129,7 @@ private:
     void onTreeTooltip(wxTreeEvent& event);
 
     std::filesystem::path inventoryPath_;
+    InventoryEditor editor_;  // the inventory files' text; inventory_ is parsed from it
     Inventory inventory_;
     wxTreeCtrl* tree_ = nullptr;
     wxTextCtrl* log_ = nullptr;

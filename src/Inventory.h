@@ -35,6 +35,8 @@ public:
     std::vector<std::string> topLevelGroups() const;
 
     const Group* group(const std::string& name) const;
+    // Every user-defined group, in first-seen order.
+    const std::vector<std::string>& groupNames() const { return groupOrder_; }
     const VarMap* hostVars(const std::string& host) const;
 
     // The variables that apply to a host, merged the way Ansible does:
@@ -68,6 +70,9 @@ private:
 // Splits a string into words like a shell would (quotes, backslashes inside quotes),
 // stopping at a '#' that starts a word.
 std::vector<std::string> splitArgs(const std::string& line);
+
+// Files in an inventory directory that Ansible skips (backups, dotfiles, .cfg, ...).
+bool isIgnoredInventoryFile(const std::filesystem::path& p);
 
 // Expands a leading '~' to $HOME.
 std::string expandUser(const std::string& path);
