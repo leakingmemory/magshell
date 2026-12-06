@@ -27,6 +27,7 @@
 
 #include "AppIcon.h"
 #include "AgentKeysDialog.h"
+#include "KeyScan.h"
 #include "SshAgent.h"
 #include "InventoryDialogs.h"
 #include "KeysDialog.h"
@@ -1101,7 +1102,12 @@ void MainFrame::openAgentKeysDialog() {
     const std::string sshDir = (wxGetHomeDir() + "/.ssh").utf8_string();
     std::string agentError;
     auto agentKeys = listAgentIdentities(agent_->socketPath(), &agentError);
-    AgentKeysDialog dlg(this, sshDir, scanPrivateKeys(sshDir), std::move(agentKeys), agentError);
+    // The helper reads ~/.ssh, so magshell needn't be allowed to.
+    std::string scanError;
+    auto scan = runKeysHelper({}, &scanError);
+    if (!scan) appendLog("ssh-agent", "could not list the keys in ~/.ssh: " + wxString::FromUTF8(scanError));
+    AgentKeysDialog dlg(this, sshDir, scan ? std::move(scan->privateKeys) : std::vector<LocalPrivateKey>{}, scanError,
+                        std::move(agentKeys), agentError);
     if (dlg.ShowModal() != wxID_OK) return;
     const auto paths = dlg.selectedPaths();
     if (paths.empty()) return;

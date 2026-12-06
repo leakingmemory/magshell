@@ -93,29 +93,6 @@ int main(int, char** argv0) {
     fs::remove_all(base);
     fs::create_directories(base);
 
-    // Scanning a key directory
-    {
-        const fs::path d = base / "dotssh";
-        fs::create_directories(d);
-        auto put = [&](const std::string& name, const std::string& text) { std::ofstream(d / name) << text; };
-        put("id_ed25519", kEncrypted);
-        put("id_ed25519.pub", std::string(kEncryptedPub) + " me@laptop\n");
-        put("old_rsa", "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n");
-        put("known_hosts", "host ssh-ed25519 AAAA\n");
-        put("config", "Host *\n");
-        put("mismatch", kEncrypted);
-        put("mismatch.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKD other\n");
-        const auto keys = scanPrivateKeys(d.string());
-        CHECK(keys.size() == 3);
-        if (keys.size() == 3) {
-            CHECK(keys[0].name == "id_ed25519" && keys[0].comment == "me@laptop" && keys[0].info.encrypted);
-            CHECK(keys[0].publicBlob == parseAuthorizedKeyLine(kEncryptedPub)->material);
-            CHECK(keys[1].name == "mismatch" && keys[1].comment.empty());  // .pub of another key
-            CHECK(keys[2].name == "old_rsa" && keys[2].publicBlob.empty() && !keys[2].info.encrypted);
-        }
-        CHECK(scanPrivateKeys((base / "missing").string()).empty());
-        fs::remove_all(d);
-    }
     // Nothing there, or nothing set
     {
         CHECK(!probeAgent("").reachable);

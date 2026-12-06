@@ -50,8 +50,6 @@ struct LocalPrivateKey {
     std::string publicBlob;  // from the file itself or its .pub; empty if unknown
     std::string comment;     // from the .pub, if there is one
 };
-// The private keys in `dir`, sorted by name. Unreadable and non-key files are skipped.
-std::vector<LocalPrivateKey> scanPrivateKeys(const std::string& dir);
 
 // An ssh-agent of our own, for when the session has none. It runs in the
 // foreground (-D) as our child with its socket in a private directory, dies

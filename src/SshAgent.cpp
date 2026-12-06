@@ -172,43 +172,6 @@ std::optional<PrivateKeyInfo> inspectPrivateKey(const std::string& text) {
     return std::nullopt;
 }
 
-std::vector<LocalPrivateKey> scanPrivateKeys(const std::string& dir) {
-    namespace fs = std::filesystem;
-    auto readSmall = [](const fs::path& p, std::string& out) {
-        std::error_code ec;
-        if (!fs::is_regular_file(p, ec) || fs::file_size(p, ec) > 64 * 1024 || ec) return false;
-        std::ifstream in(p, std::ios::binary);
-        if (!in) return false;
-        out.assign(std::istreambuf_iterator<char>(in), {});
-        return true;
-    };
-    std::vector<LocalPrivateKey> keys;
-    std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        const fs::path p = entry.path();
-        if (p.extension() == ".pub") continue;
-        std::string text;
-        if (!readSmall(p, text)) continue;
-        auto info = inspectPrivateKey(text);
-        if (!info) continue;
-        LocalPrivateKey k;
-        k.path = p.string();
-        k.name = p.filename().string();
-        k.info = *info;
-        k.publicBlob = info->publicBlob;
-        std::string pubText;
-        if (readSmall(p.string() + ".pub", pubText)) {
-            if (auto pub = parseAuthorizedKeyLine(pubText.substr(0, pubText.find('\n')))) {
-                if (k.publicBlob.empty()) k.publicBlob = pub->material;
-                if (pub->material == k.publicBlob) k.comment = pub->comment;
-            }
-        }
-        keys.push_back(std::move(k));
-    }
-    std::sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
-    return keys;
-}
-
 AgentStatus probeAgent(const std::string& socketPath, std::chrono::milliseconds timeout) {
     AgentStatus st;
     if (socketPath.empty()) {

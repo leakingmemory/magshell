@@ -1,8 +1,6 @@
 #include "AgentKeysDialog.h"
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 
 #include <wx/button.h>
 #include <wx/filedlg.h>
@@ -14,6 +12,7 @@
 #include <wx/utils.h>
 
 #include "AuthorizedKeys.h"
+#include "KeyScan.h"
 
 namespace magshell {
 
@@ -26,7 +25,8 @@ enum Column { ColFile, ColKey, ColFingerprint, ColComment, ColPassphrase, ColAge
 }  // namespace
 
 AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, std::vector<LocalPrivateKey> keys,
-                                 std::optional<std::vector<AgentIdentity>> agentKeys, const std::string& agentError)
+                                 const std::string& scanError, std::optional<std::vector<AgentIdentity>> agentKeys,
+                                 const std::string& agentError)
     : wxDialog(parent, wxID_ANY, "Add Keys to Agent", wxDefaultPosition, wxDefaultSize,
                wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
       agentKeys_(std::move(agentKeys)) {
@@ -55,7 +55,10 @@ AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, st
     keys_.reserve(keys.size());
     for (auto& k : keys) addRow(k, false);
 
-    auto* empty = new wxStaticText(this, wxID_ANY, "No private keys found there; use Other File... to pick one.");
+    auto* empty = new wxStaticText(this, wxID_ANY,
+                                   scanError.empty() ? wxString("No private keys found there; use Other File... to pick one.")
+                                                     : "Couldn't list the keys: " + u(scanError));
+    if (!scanError.empty()) empty->SetForegroundColour(wxColour(205, 40, 40));
     empty->Show(keys_.empty());
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
@@ -139,25 +142,15 @@ void AgentKeysDialog::addOtherFile() {
             return;
         }
     }
-    std::ifstream in(path, std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)), {});
-    const auto info = inspectPrivateKey(text);
-    if (!info) {
-        wxMessageBox(dlg.GetFilename() + " is not a private key.", "Add Keys to Agent", wxOK | wxICON_WARNING, this);
+    // Read by the helper: magshell itself doesn't open key files.
+    std::string error;
+    const auto scan = runKeysHelper({"--private-file", path}, &error);
+    if (!scan || scan->privateKeys.empty()) {
+        wxMessageBox(u(error.empty() ? dlg.GetFilename().utf8_string() + " is not a private key" : error),
+                     "Add Keys to Agent", wxOK | wxICON_WARNING, this);
         return;
     }
-    LocalPrivateKey k;
-    k.path = path;
-    k.name = dlg.GetFilename().utf8_string();
-    k.info = *info;
-    k.publicBlob = info->publicBlob;
-    std::ifstream pubIn(path + ".pub");
-    std::string pubLine;
-    if (std::getline(pubIn, pubLine))
-        if (auto pub = parseAuthorizedKeyLine(pubLine)) {
-            if (k.publicBlob.empty()) k.publicBlob = pub->material;
-            if (pub->material == k.publicBlob) k.comment = pub->comment;
-        }
+    const LocalPrivateKey& k = scan->privateKeys.front();
     addRow(k, true);
     list_->EnsureVisible(static_cast<long>(keys_.size()) - 1);
     updateButtons();

@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
 find_package(nlohmann_json 3.10 QUIET)
@@ -29,11 +30,18 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp)
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(magshell_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
+target_compile_definitions(magshell_core PRIVATE MAGSHELL_LIBEXECDIR="${CMAKE_INSTALL_FULL_LIBEXECDIR}")
+
+# Reads ~/.ssh for magshell and reports public information only, so magshell
+# itself can be denied access to the directory (e.g. by AppArmor).
+add_executable(magshell-keys src/keys_helper.cpp)
+target_link_libraries(magshell-keys PRIVATE magshell_core)
+target_compile_options(magshell-keys PRIVATE -Wall -Wextra)
 target_compile_options(magshell_core PRIVATE -Wall -Wextra)
 
 find_package(wxWidgets 3.2 REQUIRED COMPONENTS aui core base)
@@ -46,10 +54,11 @@ pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
 add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_dependencies(magshell magshell-keys)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
 
-include(GNUInstallDirs)
 install(TARGETS magshell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS magshell-keys RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/magshell)
 install(FILES assets/magshell.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES assets/magshell.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 # GTK and GNOME Shell trust icon-theme.cache as long as the theme's top
@@ -78,6 +87,11 @@ if(BUILD_TESTING)
     add_executable(inventory_editor_test tests/inventory_editor_test.cpp)
     target_link_libraries(inventory_editor_test PRIVATE magshell_core)
     add_test(NAME inventory_editor_test COMMAND inventory_editor_test)
+
+    add_executable(key_scan_test tests/key_scan_test.cpp)
+    target_link_libraries(key_scan_test PRIVATE magshell_core)
+    add_dependencies(key_scan_test magshell-keys)
+    add_test(NAME key_scan_test COMMAND key_scan_test)
 
     add_executable(ssh_agent_test tests/ssh_agent_test.cpp)
     target_link_libraries(ssh_agent_test PRIVATE magshell_core)

@@ -1,5 +1,7 @@
 #include "KeysDialog.h"
 
+#include "KeyScan.h"
+
 #include <algorithm>
 #include <set>
 
@@ -421,24 +423,13 @@ std::string keyLine(const AuthorizedKey& k) {
 
 // The public keys in the local ~/.ssh/*.pub files, with their file names.
 std::vector<std::pair<std::string, AuthorizedKey>> localPublicKeys() {
+    // Read by the magshell-keys helper, so magshell needn't have access to
+    // ~/.ssh; if it can't, there are just no suggestions.
     std::vector<std::pair<std::string, AuthorizedKey>> out;
-    wxLogNull quiet;  // an unreadable ~/.ssh just means no suggestions
-    const wxString dirName = wxGetHomeDir() + "/.ssh";
-    if (!wxDir::Exists(dirName)) return out;
-    wxDir dir(dirName);
-    if (!dir.IsOpened()) return out;
-    std::vector<wxString> names;
-    wxString name;
-    for (bool more = dir.GetFirst(&name, "*.pub", wxDIR_FILES); more; more = dir.GetNext(&name))
-        names.push_back(name);
-    std::sort(names.begin(), names.end());
-    for (const auto& n : names) {
-        wxFFile f(dirName + "/" + n, "rb");
-        wxString content;
-        if (!f.IsOpened() || f.Length() > 64 * 1024 || !f.ReadAll(&content, wxConvUTF8)) continue;
-        for (auto& key : parseAuthorizedKeys(content.utf8_string()).keys)
-            out.emplace_back(n.utf8_string(), std::move(key));
-    }
+    const auto scan = runKeysHelper({}, nullptr);
+    if (!scan) return out;
+    for (const auto& f : scan->publicFiles)
+        for (const auto& key : f.keys) out.emplace_back(f.name, key);
     return out;
 }
 
@@ -544,9 +535,16 @@ private:
         wxFileDialog dlg(this, "Load public key", wxGetHomeDir() + "/.ssh", "",
                          "Public keys (*.pub)|*.pub|All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
         if (dlg.ShowModal() != wxID_OK) return;
-        wxFFile f(dlg.GetPath(), "rb");
+        // Read by the helper, which passes on public keys only.
+        std::string error;
+        const auto scan = runKeysHelper({"--public-file", dlg.GetPath().utf8_string()}, &error);
+        if (!scan || scan->publicFiles.empty()) {
+            wxMessageBox(u(error), "Load Public Key", wxOK | wxICON_WARNING, this);
+            return;
+        }
         wxString content;
-        if (!f.IsOpened() || !f.ReadAll(&content, wxConvUTF8)) return;
+        for (const auto& k : scan->publicFiles.front().keys)
+            content += u(k.type + " " + k.blob + (k.comment.empty() ? "" : " " + k.comment)) + "\n";
         wxString current = text_->GetValue();
         if (!current.empty() && !current.EndsWith("\n")) current += "\n";
         text_->SetValue(current + content);

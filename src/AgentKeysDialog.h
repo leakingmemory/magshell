@@ -19,8 +19,10 @@ namespace magshell {
 class AgentKeysDialog : public wxDialog {
 public:
     // `agentKeys` is nullopt if the agent can't be asked (`agentError` says why).
+    // The keys come from the magshell-keys helper; `scanError` says why there are none if it failed.
     AgentKeysDialog(wxWindow* parent, const std::string& sshDir, std::vector<LocalPrivateKey> keys,
-                    std::optional<std::vector<AgentIdentity>> agentKeys, const std::string& agentError);
+                    const std::string& scanError, std::optional<std::vector<AgentIdentity>> agentKeys,
+                    const std::string& agentError);
 
     std::vector<std::string> selectedPaths() const;
 
