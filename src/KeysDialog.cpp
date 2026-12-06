@@ -60,15 +60,16 @@ std::size_t KeysDialog::KeyRow::commentCount() const {
 KeysDialog::KeysDialog(wxWindow* parent, const wxString& what, std::vector<std::string> hosts)
     : wxDialog(parent, wxID_ANY, "Authorized Keys: " + what, wxDefaultPosition,
                wxSize(1100, 640), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER | wxMAXIMIZE_BOX),
-      hosts_(std::move(hosts)) {
-    for (const auto& h : hosts_) results_[h] = std::nullopt;
+      baseHosts_(hosts), hosts_(std::move(hosts)) {
+    for (const auto& h : hosts_) {
+        results_[h] = std::nullopt;
+        entriesOf_[h] = {h};
+    }
 
     auto* top = new wxBoxSizer(wxHORIZONTAL);
     top->Add(new wxStaticText(this, wxID_ANY, "Show keys on:"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
     filter_ = new wxChoice(this, wxID_ANY);
-    filter_->Append(wxString::Format("all %zu hosts", hosts_.size()));
-    for (const auto& h : hosts_) filter_->Append(u(h));
-    filter_->SetSelection(0);
+    refillFilter();
     top->Add(filter_, 0, wxALIGN_CENTER_VERTICAL);
     status_ = new wxStaticText(this, wxID_ANY, "");
     top->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, 16);
@@ -159,8 +160,67 @@ void KeysDialog::setLoading() {
 }
 
 void KeysDialog::setLoading(const std::string& host) {
-    if (const auto it = results_.find(host); it != results_.end()) it->second.reset();
+    const auto it = entriesOf_.find(host);
+    for (const auto& entry : it != entriesOf_.end() ? it->second : std::vector<std::string>{host})
+        if (const auto r = results_.find(entry); r != results_.end()) r->second.reset();
     rebuild();
+}
+
+void KeysDialog::setAccounts(const std::string& host, const std::vector<std::string>& entries) {
+    std::vector<std::string>& old = entriesOf_[host];
+    if (old.empty()) old = {host};
+    if (old == entries) return;
+    // The new entries take the place of the old ones in the list.
+    std::vector<std::string> next;
+    bool placed = false;
+    for (const auto& e : hosts_) {
+        if (std::find(old.begin(), old.end(), e) == old.end()) {
+            next.push_back(e);
+        } else if (!placed) {
+            next.insert(next.end(), entries.begin(), entries.end());
+            placed = true;
+        }
+    }
+    if (!placed) next.insert(next.end(), entries.begin(), entries.end());
+    for (const auto& e : old) results_.erase(e);
+    for (const auto& e : entries) results_[e] = std::nullopt;
+    old = entries;
+    hosts_ = std::move(next);
+    refillFilter();
+    rebuild();
+}
+
+wxString KeysDialog::noun(std::size_t n) const {
+    const bool accounts = std::any_of(hosts_.begin(), hosts_.end(),
+                                      [](const std::string& e) { return e.find('@') != std::string::npos; });
+    return accounts ? (n == 1 ? "account" : "accounts") : (n == 1 ? "host" : "hosts");
+}
+
+void KeysDialog::refillFilter() {
+    const wxString current = filter_->GetSelection() > 0 ? filter_->GetStringSelection() : wxString();
+    filter_->Clear();
+    filter_->Append(wxString::Format("all %zu ", hosts_.size()) + noun(hosts_.size()));
+    int select = 0;
+    for (const auto& h : hosts_) {
+        const int i = filter_->Append(u(h));
+        if (u(h) == current) select = i;
+    }
+    filter_->SetSelection(select);
+    filter_->InvalidateBestSize();
+    // Column headers follow: hosts, or accounts once a host is listed by account.
+    wxListItem col;
+    col.SetMask(wxLIST_MASK_TEXT);
+    const bool accounts = noun(2) == "accounts";
+    if (keys_) {
+        col.SetText(accounts ? "Accounts" : "Hosts");
+        keys_->SetColumn(3, col);
+    }
+    for (wxListView* list : {detail_, problems_}) {
+        if (!list) continue;
+        col.SetText(accounts ? "Account" : "Host");
+        list->SetColumn(0, col);
+    }
+    if (GetSizer()) Layout();
 }
 
 void KeysDialog::setResult(const std::string& host, HostResult result) {
@@ -327,8 +387,8 @@ void KeysDialog::updateStatus() {
     wxString text = wxString::Format("%zu distinct key%s", rows_.size(), rows_.size() == 1 ? "" : "s");
     if (users.size() == 1) text += " for user " + u(*users.begin());
     else if (users.size() > 1) text += wxString::Format(" for %zu different users", users.size());
-    if (loading) text += wxString::Format(wxString::FromUTF8("  ·  reading %zu host%s…"), loading, loading == 1 ? "" : "s");
-    if (failed) text += wxString::Format(wxString::FromUTF8("  ·  %zu host%s could not be read"), failed, failed == 1 ? "" : "s");
+    if (loading) text += wxString::Format(wxString::FromUTF8("  ·  reading %zu "), loading) + noun(loading) + wxString::FromUTF8("…");
+    if (failed) text += wxString::Format(wxString::FromUTF8("  ·  %zu "), failed) + noun(failed) + " could not be read";
     if (invalid) text += wxString::Format(wxString::FromUTF8("  ·  %zu invalid line%s"), invalid, invalid == 1 ? "" : "s");
     status_->SetLabel(text);
 }
@@ -649,9 +709,9 @@ void KeysDialog::addKeys(const wxString& text) {
         return std::size_t{0};
     };
     auto onHosts = [&](std::size_t n) {
-        if (n == 0) return wxString("on none of the hosts");
-        if (n == readable) return wxString(readable == 1 ? "already on the host" : "already on all hosts");
-        return wxString::Format("on %zu of %zu hosts", n, readable);
+        if (n == 0) return "on none of the " + noun(2);
+        if (n == readable) return readable == 1 ? "already on the " + noun(1) : "already on all " + noun(2);
+        return wxString::Format("on %zu of %zu ", n, readable) + noun(readable);
     };
 
     std::vector<AddKeyDialog::Suggestion> suggestions;

@@ -115,6 +115,11 @@ if(BUILD_TESTING AND NOT WIN32)
     add_dependencies(key_scan_test magshell-keys)
     add_test(NAME key_scan_test COMMAND key_scan_test)
 
+    # The agent's listing of every account's keys, with a fake password database.
+    add_test(NAME agent_keys_test
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_keys_test.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py ${CMAKE_CURRENT_BINARY_DIR})
+
     add_executable(ssh_agent_test tests/ssh_agent_test.cpp)
     target_link_libraries(ssh_agent_test PRIVATE magshell_core)
     # Stands in for ssh-agent in ssh_agent_test.

@@ -36,12 +36,16 @@ public:
         bool utf8 = true;    // false: shown with replacement characters, not editable
         AuthorizedKeysFile file;
     };
-    // Marks every host (or one) as loading again, before re-reading.
+    // Marks every entry (or a host's entries) as loading again, before re-reading.
     void setLoading();
     void setLoading(const std::string& host);
-    void setResult(const std::string& host, HostResult result);
+    // An entry is a host, or for a host read as superuser one of its
+    // accounts ("alice@web1"); results and edits are by entry.
+    void setResult(const std::string& entry, HostResult result);
+    // Replaces `host`'s entries with `entries` (all loading), e.g. its accounts.
+    void setAccounts(const std::string& host, const std::vector<std::string>& entries);
 
-    const std::vector<std::string>& hosts() const { return hosts_; }
+    const std::vector<std::string>& hosts() const { return baseHosts_; }  // as opened
 
     std::function<void()> onRefresh;  // re-read the files; results come via setResult
 
@@ -88,7 +92,13 @@ private:
     void addKeys(const wxString& text);
     bool loading() const;
 
-    std::vector<std::string> hosts_;
+    void refillFilter();
+    // "hosts" or, once any host is listed by account, "accounts".
+    wxString noun(std::size_t n) const;
+
+    std::vector<std::string> baseHosts_;  // the hosts the dialog was opened for
+    std::vector<std::string> hosts_;  // the entries, in display order
+    std::map<std::string, std::vector<std::string>> entriesOf_;  // host -> its entries
     std::map<std::string, std::optional<HostResult>> results_;  // nullopt: loading
     std::vector<KeyRow> rows_;     // all keys, sorted
     std::vector<std::size_t> shown_;  // indices into rows_ shown in keys_

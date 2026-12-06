@@ -1276,41 +1276,109 @@ KeysDialog* MainFrame::keyDialog(std::uint64_t dialogId) {
     if (it == keyDialogs_.end()) return nullptr;
     if (!it->second) {  // closed
         keyDialogs_.erase(it);
+        keyTargets_.erase(dialogId);
         return nullptr;
     }
     return it->second;
 }
 
+MainFrame::KeyTarget MainFrame::keyTarget(std::uint64_t dialogId, const std::string& entry) const {
+    if (const auto d = keyTargets_.find(dialogId); d != keyTargets_.end())
+        if (const auto t = d->second.find(entry); t != d->second.end()) return t->second;
+    return {entry, {}, {}};
+}
+
 void MainFrame::readKeys(std::uint64_t dialogId, const std::vector<std::string>* only) {
     KeysDialog* dlg = keyDialog(dialogId);
     if (!dlg) return;
-    // Delivers on the GUI thread, if the dialog is still open.
-    auto deliver = [this, dialogId](const std::string& host, KeysDialog::HostResult result) {
-        if (KeysDialog* d = keyDialog(dialogId)) d->setResult(host, std::move(result));
+
+    auto parse = [](const json& res, KeysDialog::HostResult& r) {
+        r.user = res.value("user", "");
+        r.path = res.value("path", "");
+        r.exists = res.value("exists", false);
+        r.sha256 = res.value("sha256", "");
+        r.utf8 = res.value("utf8", true);
+        r.file = parseAuthorizedKeys(res.value("content", ""));
+    };
+    // One entry per host: its login account. Delivered on the GUI thread, if
+    // the dialog is still open.
+    auto deliverHost = [this, dialogId](const std::string& host, KeysDialog::HostResult result) {
+        KeysDialog* d = keyDialog(dialogId);
+        if (!d) return;
+        keyTargets_[dialogId][host] = {host, {}, {}};
+        d->setAccounts(host, {host});
+        d->setResult(host, std::move(result));
     };
 
     for (const auto& host : only ? *only : dlg->hosts()) {
         Connection* conn = connectedConnection(host);
-        const bool sent = conn && conn->request({{"op", "authorized_keys"}}, [this, deliver, host](const json& reply) {
+        if (conn && elevated_.count(host)) {
+            // As superuser: every account's files, one entry each ("alice@web1").
+            struct Account {
+                std::string entry;
+                KeyTarget target;
+                KeysDialog::HostResult result;
+            };
+            const bool sent = conn->request({{"op", "authorized_keys_all"}}, [this, dialogId, host, parse,
+                                                                              deliverHost](const json& reply) {
+                if (!reply.value("ok", false)) {
+                    KeysDialog::HostResult r;
+                    r.error = reply.value("error", "request failed");
+                    if (r.error.rfind("ValueError: ", 0) == 0) r.error.erase(0, 12);
+                    CallAfter([deliverHost, host, r = std::move(r)]() mutable { deliverHost(host, std::move(r)); });
+                    return;
+                }
+                const json res = reply.value("result", json::object());
+                std::vector<Account> accounts;
+                std::set<std::string> used;
+                for (const auto& a : res.value("accounts", json::array())) {
+                    Account acc;
+                    acc.target = {host, a.value("user", ""), a.value("path", "")};
+                    acc.entry = acc.target.user + "@" + host;
+                    // A second file of the same account (authorized_keys2, ...) gets its name added.
+                    const std::string file = std::filesystem::path(acc.target.path).filename().string();
+                    if (file != "authorized_keys" || used.count(acc.entry)) acc.entry += " (" + file + ")";
+                    while (used.count(acc.entry)) acc.entry += "'";
+                    used.insert(acc.entry);
+                    if (a.contains("error")) acc.result.error = a.value("error", "");
+                    else parse(a, acc.result);
+                    accounts.push_back(std::move(acc));
+                }
+                std::string note = std::to_string(accounts.size()) + " key file" + (accounts.size() == 1 ? "" : "s") +
+                                   " among " + std::to_string(res.value("users_checked", 0)) +
+                                   " accounts (AuthorizedKeysFile from " + res.value("source", "?") + ")";
+                if (const std::string cmd = res.value("keys_command", ""); !cmd.empty())
+                    note += "; AuthorizedKeysCommand " + cmd + " may allow further keys, not shown";
+                CallAfter([this, dialogId, host, note, accounts = std::move(accounts)]() mutable {
+                    KeysDialog* d = keyDialog(dialogId);
+                    if (!d) return;
+                    appendLog(host, wxString::FromUTF8(note));
+                    auto& targets = keyTargets_[dialogId];
+                    for (auto it = targets.begin(); it != targets.end();)
+                        it = it->second.host == host ? targets.erase(it) : std::next(it);
+                    std::vector<std::string> entries;
+                    for (const auto& a : accounts) {
+                        entries.push_back(a.entry);
+                        targets[a.entry] = a.target;
+                    }
+                    d->setAccounts(host, entries);
+                    for (auto& a : accounts) d->setResult(a.entry, std::move(a.result));
+                });
+            });
+            if (sent) continue;
+        }
+        const bool sent = conn && conn->request({{"op", "authorized_keys"}}, [this, host, parse,
+                                                                             deliverHost](const json& reply) {
             // On the connection's thread: parse here, hand over on the GUI thread.
             KeysDialog::HostResult r;
-            if (!reply.value("ok", false)) {
-                r.error = reply.value("error", "request failed");
-            } else {
-                const json res = reply.value("result", json::object());
-                r.user = res.value("user", "");
-                r.path = res.value("path", "");
-                r.exists = res.value("exists", false);
-                r.sha256 = res.value("sha256", "");
-                r.utf8 = res.value("utf8", true);
-                r.file = parseAuthorizedKeys(res.value("content", ""));
-            }
-            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+            if (!reply.value("ok", false)) r.error = reply.value("error", "request failed");
+            else parse(reply.value("result", json::object()), r);
+            CallAfter([deliverHost, host, r = std::move(r)]() mutable { deliverHost(host, std::move(r)); });
         });
         if (!sent) {
             KeysDialog::HostResult r;
             r.error = "not connected";
-            deliver(host, std::move(r));
+            deliverHost(host, std::move(r));
         }
     }
 }
@@ -1338,10 +1406,16 @@ void MainFrame::appendKeys(std::uint64_t dialogId, const std::vector<KeysDialog:
     }
 }
 
-void MainFrame::sendKeyEdit(std::uint64_t dialogId, const std::string& host, const json& req,
+void MainFrame::sendKeyEdit(std::uint64_t dialogId, const std::string& entry, const json& request,
                             const std::string& action, const std::string& what) {
+    // The entry may be one account's file on a host read as superuser.
+    const KeyTarget target = keyTarget(dialogId, entry);
+    const std::string host = target.host;
+    json req = request;
+    if (!target.user.empty()) req["user"] = target.user;
+    if (!target.path.empty()) req["path"] = target.path;
     // Logged and re-read on the GUI thread, so the dialog shows the result.
-    auto done = [this, dialogId, host, action, what](bool ok, const std::string& detail) {
+    auto done = [this, dialogId, host, entry, action, what](bool ok, const std::string& detail) {
         const wxString key = wxString::FromUTF8(what);
         if (ok)
             appendLog(host, (action == "add" ? "added key " + key + " to " : "commented out key " + key + " in ") +
@@ -1351,7 +1425,7 @@ void MainFrame::sendKeyEdit(std::uint64_t dialogId, const std::string& host, con
                                 wxString::FromUTF8(detail));
         if (!ok)
             if (KeysDialog* d = keyDialog(dialogId))
-                wxMessageBox(wxString::FromUTF8(host + ": " + detail),
+                wxMessageBox(wxString::FromUTF8(entry + ": " + detail),
                              action == "add" ? "Add Key" : "Remove Key", wxOK | wxICON_ERROR, d);
         const std::vector<std::string> only{host};
         readKeys(dialogId, &only);

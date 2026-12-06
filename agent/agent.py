@@ -408,6 +408,86 @@ def op_authorized_keys(req):
             "sha256": hashlib.sha256(data).hexdigest(), "utf8": utf8}
 
 
+def _sshd_keys_settings():
+    """(AuthorizedKeysFile patterns, where they came from, AuthorizedKeysCommand)
+    as sshd uses them: from `sshd -T` when that works (needs root), else
+    OpenSSH's defaults. Match blocks aren't taken into account."""
+    for sshd in ("/usr/sbin/sshd", "/usr/local/sbin/sshd", "/sbin/sshd"):
+        if not os.access(sshd, os.X_OK):
+            continue
+        try:
+            proc = subprocess.Popen([sshd, "-T"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            out, _ = proc.communicate(timeout=15)
+        except Exception:
+            break
+        if proc.returncode != 0:
+            break
+        files, command = None, ""
+        for line in out.decode("utf-8", "replace").splitlines():
+            key, _, value = line.partition(" ")
+            key, value = key.lower(), value.strip()
+            if key == "authorizedkeysfile" and value and value != "none":
+                files = value.split()
+            elif key == "authorizedkeyscommand" and value != "none":
+                command = value
+        if files:
+            return files, sshd + " -T", command
+        break
+    return [".ssh/authorized_keys", ".ssh/authorized_keys2"], "OpenSSH defaults", ""
+
+
+def _expand_keys_pattern(pattern, pw):
+    """An AuthorizedKeysFile pattern for one account: %h home, %u user, %U uid, %% %."""
+    out, i = [], 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "%" and i + 1 < len(pattern):
+            t = pattern[i + 1]
+            out.append({"h": pw.pw_dir, "u": pw.pw_name, "U": str(pw.pw_uid), "%": "%"}.get(t, "%" + t))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    path = "".join(out)
+    return path if path.startswith("/") else os.path.join(pw.pw_dir, path)
+
+
+def op_authorized_keys_all(req):
+    """Every account's authorized_keys files (needs root): for each account in
+    the password database, each AuthorizedKeysFile that exists, read like
+    op_authorized_keys. The account we run as is always listed, with its
+    first file even if missing, so keys can be added to it."""
+    import pwd
+    if os.geteuid() != 0:
+        raise ValueError("listing every account's keys needs a superuser connection")
+    patterns, source, command = _sshd_keys_settings()
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    accounts, seen, total = [], set(), 0
+    users = sorted(pwd.getpwall(), key=lambda p: (p.pw_uid != 0, p.pw_name))
+    for pw in users:
+        if pw.pw_name in seen:
+            continue
+        seen.add(pw.pw_name)
+        for i, pattern in enumerate(patterns):
+            path = _expand_keys_pattern(pattern, pw)
+            exists = os.path.lexists(path)
+            if not exists and not (pw.pw_name == me and i == 0):
+                continue
+            entry = {"user": pw.pw_name, "uid": pw.pw_uid, "home": pw.pw_dir, "shell": pw.pw_shell,
+                     "path": path}
+            try:
+                entry.update(op_authorized_keys({"user": pw.pw_name, "path": path}))
+                total += len(entry.get("content", ""))
+                if total > 8 * MAX_KEYS_FILE:
+                    raise ValueError("too much authorized_keys data on this host")
+            except (IOError, OSError, ValueError) as e:
+                entry["error"] = "%s: %s" % (type(e).__name__, e)
+            accounts.append(entry)
+    return {"accounts": accounts, "source": source, "patterns": patterns,
+            "keys_command": command, "users_checked": len(seen)}
+
+
 def _replace_file(path, data, new_owner=None):
     """Atomically replaces `path` (following symlinks) with `data`, keeping
     its permissions and owner: sshd's StrictModes rejects a file that has
@@ -636,6 +716,7 @@ OPS = {
     "authorized_keys": op_authorized_keys,
     "authorized_keys_comment": op_authorized_keys_comment,
     "authorized_keys_append": op_authorized_keys_append,
+    "authorized_keys_all": op_authorized_keys_all,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,

@@ -166,6 +166,15 @@ private:
     wxString lastCommand_;
     // Open key dialogs by id; replies arriving after a dialog closed are dropped.
     std::map<std::uint64_t, wxWeakRef<KeysDialog>> keyDialogs_;
+    // What each entry of a keys dialog is: a host's login account (user and
+    // path empty), or one account's file on a host read as superuser.
+    struct KeyTarget {
+        std::string host;
+        std::string user;
+        std::string path;
+    };
+    std::map<std::uint64_t, std::map<std::string, KeyTarget>> keyTargets_;  // by dialog, then entry
+    KeyTarget keyTarget(std::uint64_t dialogId, const std::string& entry) const;
     std::uint64_t nextKeyDialog_ = 1;
     std::map<std::uint64_t, wxWeakRef<SshAuditDialog>> auditDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
