@@ -23,7 +23,7 @@ file(READ ${AGENT_PY} MAGSHELL_AGENT_SOURCE)
 configure_file(src/AgentSource.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AgentSource.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp)
+add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -37,7 +37,7 @@ include(${wxWidgets_USE_FILE})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
 
-add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp)
+add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
 
@@ -50,6 +50,10 @@ if(BUILD_TESTING)
     add_executable(authorized_keys_test tests/authorized_keys_test.cpp)
     target_link_libraries(authorized_keys_test PRIVATE magshell_core)
     add_test(NAME authorized_keys_test COMMAND authorized_keys_test)
+
+    add_executable(ssh_audit_test tests/ssh_audit_test.cpp)
+    target_link_libraries(ssh_audit_test PRIVATE magshell_core)
+    add_test(NAME ssh_audit_test COMMAND ssh_audit_test)
 
     # Runs the real bootstrap + agent through a local /bin/sh (needs python3 >= 3.6).
     add_executable(connection_test tests/connection_test.cpp)

@@ -525,12 +525,109 @@ def op_authorized_keys_append(req):
             "sha256": hashlib.sha256(new).hexdigest()}
 
 
+# Launch arguments after -c: the bootstrap passes $SSH_CONNECTION here, since
+# sudo drops it from the environment.
+_launch_args = list(sys.argv[1:])
+
+KEXINIT_FIELDS = ("kex", "host_key", "ciphers_c2s", "ciphers_s2c", "macs_c2s", "macs_s2c",
+                  "compression_c2s", "compression_s2c", "languages_c2s", "languages_s2c")
+
+
+def _ssh_endpoint(req):
+    if req.get("address"):
+        return str(req["address"]), int(req.get("port", 22))
+    conn = os.environ.get("SSH_CONNECTION") or " ".join(_launch_args)
+    parts = conn.split()
+    if len(parts) != 4:
+        raise ValueError("not connected over ssh (no SSH_CONNECTION)")
+    return parts[2], int(parts[3])
+
+
+def _recv_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise ValueError("server closed the connection during key exchange")
+        data += chunk
+    return data
+
+
+def parse_kexinit(payload):
+    """Algorithm lists from an SSH_MSG_KEXINIT payload (RFC 4253 7.1)."""
+    if len(payload) < 17 or payload[0] != 20:
+        raise ValueError("expected KEXINIT, got message type %d" % (payload[0] if payload else -1))
+    pos = 17  # message type + 16-byte cookie
+    out = {}
+    for field in KEXINIT_FIELDS:
+        if pos + 4 > len(payload):
+            raise ValueError("truncated KEXINIT")
+        (n,) = struct.unpack(">I", payload[pos:pos + 4])
+        pos += 4
+        if pos + n > len(payload):
+            raise ValueError("truncated KEXINIT")
+        text = payload[pos:pos + n].decode("ascii", "replace")
+        pos += n
+        out[field] = [a for a in text.split(",") if a]
+    return out
+
+
+def op_ssh_kexinit(req):
+    """Connects to the sshd this session came in through (or address/port) and
+    returns its identification string and the algorithms its KEXINIT offers.
+    Only the unencrypted start of the handshake is read; nothing is negotiated."""
+    address, port = _ssh_endpoint(req)
+    timeout = float(req.get("timeout", 15))
+    sock = socket.create_connection((address, port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        sock.sendall(b"SSH-2.0-magshell_audit\r\n")
+        # The server may send other lines before its identification string.
+        banner = None
+        buf = b""
+        for _ in range(64):
+            while b"\n" not in buf:
+                chunk = sock.recv(256)
+                if not chunk:
+                    raise ValueError("server closed the connection before identifying itself")
+                buf += chunk
+                if len(buf) > 8192:
+                    raise ValueError("no SSH identification string")
+            line, buf = buf.split(b"\n", 1)
+            if line.startswith(b"SSH-"):
+                banner = line.rstrip(b"\r").decode("utf-8", "replace")
+                break
+        if banner is None:
+            raise ValueError("no SSH identification string")
+        if not (banner.startswith("SSH-2.0-") or banner.startswith("SSH-1.99-")):
+            raise ValueError("not an SSH 2 server: %s" % banner)
+        # The first binary packet: uint32 length, byte padding length, payload, padding.
+        while len(buf) < 5:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ValueError("server closed the connection during key exchange")
+            buf += chunk
+        length, padding = struct.unpack(">IB", buf[:5])
+        if length < 1 + padding or length > 35000:
+            raise ValueError("bad packet length %d" % length)
+        rest = 4 + length - len(buf)
+        if rest > 0:
+            buf += _recv_exact(sock, rest)
+        payload = buf[5:4 + length - padding]
+        result = parse_kexinit(payload)
+    finally:
+        sock.close()
+    result.update({"banner": banner, "address": address, "port": port})
+    return result
+
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
     "authorized_keys_comment": op_authorized_keys_comment,
     "authorized_keys_append": op_authorized_keys_append,
     "info": op_info,
+    "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,
     "pty_open": op_pty_open,
     "pty_input": op_pty_input,

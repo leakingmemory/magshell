@@ -18,6 +18,8 @@
 #include <wx/textdlg.h>
 
 #include "KeysDialog.h"
+#include "SshAudit.h"
+#include "SshAuditDialog.h"
 #include "TerminalView.h"
 
 using nlohmann::json;
@@ -39,6 +41,7 @@ enum {
     ID_ListKeys,
     ID_AddKey,
     ID_PrevHost,
+    ID_AuditSsh,
 };
 
 // Icons in the command tabs' host lists.
@@ -130,6 +133,10 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
                      "Show the keys in ~/.ssh/authorized_keys on the selected connected hosts");
     keysMenu->Append(ID_AddKey, "&Add Key...",
                      "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
+    keysMenu->AppendSeparator();
+    keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
+                     "Check that the selected connected hosts use a post-quantum key exchange and "
+                     "offer no ciphers or MACs with known flaws");
 
     auto* helpMenu = new wxMenu;
     helpMenu->Append(wxID_ABOUT);
@@ -187,6 +194,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
     Bind(wxEVT_MENU, &MainFrame::onListKeys, this, ID_ListKeys);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openKeysDialog(true); }, ID_AddKey);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAuditDialog(); }, ID_AuditSsh);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
     Bind(wxEVT_MENU, &MainFrame::onRunCommand, this, ID_RunCommand);
@@ -753,6 +761,105 @@ void MainFrame::onAbout(wxCommandEvent&) {
     wxAboutBox(info, this);
 }
 
+// ---------------------------------------------------------------- SSH audit
+
+void MainFrame::openAuditDialog() {
+    const std::vector<std::string> hosts = selectedHosts();
+    std::vector<std::string> connected;
+    for (const auto& h : hosts)
+        if (stateOf(h) == ConnectionState::Connected) connected.push_back(h);
+    if (connected.empty()) {
+        wxMessageBox("None of the selected hosts are connected.", "SSH Algorithms",
+                     wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+
+    const std::uint64_t id = nextAuditDialog_++;
+    auto* dlg = new SshAuditDialog(this, what, connected);
+    auditDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { runAudit(id); };
+    dlg->Show();
+    runAudit(id);
+}
+
+SshAuditDialog* MainFrame::auditDialog(std::uint64_t dialogId) {
+    const auto it = auditDialogs_.find(dialogId);
+    if (it == auditDialogs_.end()) return nullptr;
+    if (!it->second) {  // closed
+        auditDialogs_.erase(it);
+        return nullptr;
+    }
+    return it->second;
+}
+
+void MainFrame::runAudit(std::uint64_t dialogId) {
+    SshAuditDialog* dlg = auditDialog(dialogId);
+    if (!dlg) return;
+    auto deliver = [this, dialogId](const std::string& host, SshAuditDialog::HostResult result) {
+        if (!result.error.empty()) appendLog(host, "SSH algorithm check failed: " + wxString::FromUTF8(result.error));
+        else appendLog(host, "SSH algorithms: " + wxString::FromUTF8(result.audit.summary()));
+        if (SshAuditDialog* d = auditDialog(dialogId)) d->setResult(host, std::move(result));
+    };
+
+    for (const auto& host : dlg->hosts()) {
+        // The client side: what this host's ssh command line would negotiate.
+        std::string error;
+        const auto connectArgv = buildConnectCommand(host, inventory_.effectiveVars(host), &error);
+        const auto query = sshConfigQueryCommand(connectArgv);
+
+        Connection* conn = connectedConnection(host);
+        const bool sent = conn && conn->request({{"op", "ssh_kexinit"}}, [this, deliver, host, query](const json& reply) {
+            // On the connection's thread: ssh -G is quick, and only this host waits.
+            SshAuditDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+                if (r.error.rfind("ValueError: ", 0) == 0) r.error.erase(0, 12);
+            } else {
+                const json res = reply.value("result", json::object());
+                auto list = [&](const char* k) { return res.value(k, std::vector<std::string>{}); };
+                SshAlgorithms server;
+                server.kex = list("kex");
+                server.hostKey = list("host_key");
+                server.ciphers = list("ciphers_c2s");
+                server.macs = list("macs_c2s");
+                if (list("ciphers_s2c") != server.ciphers) server.ciphersS2C = list("ciphers_s2c");
+                if (list("macs_s2c") != server.macs) server.macsS2C = list("macs_s2c");
+
+                std::optional<SshAlgorithms> client;
+                std::string clientError;
+                int version = 0;
+                if (query.empty()) {
+                    clientError = "not reached through ssh";
+                } else if (auto dump = captureCommand(query, std::chrono::seconds(10), &clientError)) {
+                    client = parseSshConfigDump(*dump);
+                    if (client->kex.empty()) {
+                        client.reset();
+                        clientError = "ssh -G printed no algorithms";
+                    }
+                    if (auto v = captureCommand({query.front(), "-V"}, std::chrono::seconds(10), nullptr))
+                        version = parseOpenSshVersion(*v);
+                }
+                r.audit = auditSsh(std::move(server), std::move(client), version);
+                r.audit.clientError = clientError;
+                r.audit.banner = res.value("banner", "");
+                const std::string address = res.value("address", "");
+                r.audit.endpoint = (address.find(':') != std::string::npos ? "[" + address + "]" : address) +
+                                   ":" + std::to_string(res.value("port", 0));
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) {
+            SshAuditDialog::HostResult r;
+            r.error = "not connected";
+            deliver(host, std::move(r));
+        }
+    }
+}
+
 void MainFrame::onListKeys(wxCommandEvent&) { openKeysDialog(false); }
 
 void MainFrame::openKeysDialog(bool add) {
@@ -962,6 +1069,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys...")->Enable(st == ConnectionState::Connected);
         menu.Append(ID_AddKey, "&Add Key...")->Enable(st == ConnectionState::Connected);
+        menu.Append(ID_AuditSsh, "Check SSH A&lgorithms...")->Enable(st == ConnectionState::Connected);
     } else {
         menu.Append(ID_Connect, "&Connect All");
         menu.Append(ID_ConnectSuperuser, "Connect All as &Superuser...");
@@ -972,6 +1080,7 @@ void MainFrame::onTreeMenu(wxTreeEvent& event) {
         menu.AppendSeparator();
         menu.Append(ID_ListKeys, "List Authorized &Keys on Connected Hosts...");
         menu.Append(ID_AddKey, "&Add Key to Connected Hosts...");
+        menu.Append(ID_AuditSsh, "Check SSH A&lgorithms on Connected Hosts...");
     }
     PopupMenu(&menu);
 }

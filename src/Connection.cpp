@@ -181,11 +181,13 @@ std::string bootstrapScript(const std::vector<std::string>& interpreters,
         // which must parse it: double quotes only, nothing else special inside.
         s += "if [ $m = su ]; then exec su " + become.user + " -c \"$p -I -c \\\"";
         s += kStage1Elevated;
-        s += "\\\"\"; fi; ";
+        // sudo (and su -l) drop SSH_CONNECTION, which the agent needs to find
+        // the sshd it came in through, so it also goes in as arguments.
+        s += "\\\" $SSH_CONNECTION\"; fi; ";
         // -S: password from stdin (no terminal here); -p: a prompt we recognise.
         s += "exec sudo -S -p Password: -u " + become.user + " \"$p\" -I -c \"";
         s += kStage1Elevated;
-        s += "\"; ";
+        s += "\" \"$SSH_CONNECTION\"; ";
     }
     s += "fi; done; echo ";
     s += kNoPythonMarker;

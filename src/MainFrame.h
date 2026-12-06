@@ -15,6 +15,7 @@
 #include "Connection.h"
 #include "Inventory.h"
 #include "KeysDialog.h"
+#include "SshAuditDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -101,6 +102,10 @@ private:
     void readKeys(std::uint64_t dialogId, const std::vector<std::string>* only = nullptr);
     KeysDialog* keyDialog(std::uint64_t dialogId);
     void commentOutKeys(std::uint64_t dialogId, const std::vector<KeysDialog::CommentOut>& edits);
+    // Checks the SSH algorithms of the selected connected hosts.
+    void openAuditDialog();
+    void runAudit(std::uint64_t dialogId);
+    SshAuditDialog* auditDialog(std::uint64_t dialogId);
     void onConnect(wxCommandEvent&);
     void onConnectSuperuser(wxCommandEvent&);
     void onDisconnect(wxCommandEvent&);
@@ -126,6 +131,8 @@ private:
     // Open key dialogs by id; replies arriving after a dialog closed are dropped.
     std::map<std::uint64_t, wxWeakRef<KeysDialog>> keyDialogs_;
     std::uint64_t nextKeyDialog_ = 1;
+    std::map<std::uint64_t, wxWeakRef<SshAuditDialog>> auditDialogs_;
+    std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;
     std::map<std::string, ConnectionState> loggedState_;

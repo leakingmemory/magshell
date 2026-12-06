@@ -2,7 +2,7 @@
 // connection_test. Behaves like the real ones without a terminal: sudo -S
 // prompts on stderr and retries, OpenPAM's su prompts on stdout and quits.
 // The password is "s3cret"; FAKE_NOPASSWD=1 skips sudo's prompt (NOPASSWD).
-// Runs the command as the current user.
+// Runs the command as the current user. sudo drops SSH_CONNECTION like env_reset.
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
         put(2, "Sorry, try again.\n");
         if (++tries == 3) return 1;
     }
+    unsetenv("SSH_CONNECTION");  // env_reset drops it, as real sudo does
     execvp(argv[i], argv + i);
     return 127;
 }

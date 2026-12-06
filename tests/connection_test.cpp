@@ -10,10 +10,17 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <sys/types.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "Connection.h"
 
@@ -87,6 +94,63 @@ static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& p
         CHECK(pong && pong->value("ok", false));
     }
     return st;
+}
+
+// A pretend sshd on 127.0.0.1 that answers one connection with a line before
+// its identification string, then a KEXINIT split over two writes. Returns the port.
+static int fakeSshd(std::thread& thread) {
+    // CLOEXEC: the agent started later must not inherit (and keep open) the listener.
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(fd, 1) != 0) return -1;
+    socklen_t len = sizeof addr;
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    thread = std::thread([fd] {
+        const int c = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+        close(fd);
+        if (c < 0) return;
+        auto u32 = [](std::uint32_t n) {
+            return std::string{char(n >> 24), char((n >> 16) & 0xff), char((n >> 8) & 0xff), char(n & 0xff)};
+        };
+        std::string payload(1, '\x14');
+        payload += std::string(16, '\x42');  // cookie
+        const char* lists[] = {"sntrup761x25519-sha512@openssh.com,curve25519-sha256,kex-strict-s-v00@openssh.com",
+                               "ssh-ed25519,rsa-sha2-512",
+                               "aes256-gcm@openssh.com,aes128-ctr",
+                               "aes256-gcm@openssh.com,aes128-cbc",
+                               "hmac-sha2-256-etm@openssh.com",
+                               "hmac-sha2-256-etm@openssh.com",
+                               "none", "none", "", ""};
+        for (const char* l : lists) payload += u32(static_cast<std::uint32_t>(std::strlen(l))) + l;
+        payload += std::string(1, '\0') + u32(0);
+        const std::size_t padding = 8 - (5 + payload.size()) % 8 + 4;
+        const std::string packet = u32(static_cast<std::uint32_t>(1 + payload.size() + padding)) +
+                                   char(padding) + payload + std::string(padding, '\0');
+        const std::string hello = "Welcome\r\nSSH-2.0-FakeSSH_1.0 test\r\n" + packet.substr(0, 9);
+        (void)!write(c, hello.data(), hello.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        (void)!write(c, packet.data() + 9, packet.size() - 9);
+        char buf[256];
+        (void)!read(c, buf, sizeof buf);  // the client's identification
+        close(c);
+    });
+    return ntohs(addr.sin_port);
+}
+
+static void checkKexinit(const std::optional<json>& reply, int port) {
+    CHECK(reply && reply->value("ok", false));
+    if (!reply || !reply->value("ok", false)) {
+        if (reply) std::cerr << "  " << reply->dump() << "\n";
+        return;
+    }
+    const json& r = (*reply)["result"];
+    CHECK(r.value("banner", "") == "SSH-2.0-FakeSSH_1.0 test");
+    CHECK(r.value("address", "") == "127.0.0.1" && r.value("port", 0) == port);
+    CHECK(r["kex"].size() == 3 && r["kex"][0] == "sntrup761x25519-sha512@openssh.com");
+    CHECK(r["ciphers_c2s"][1] == "aes128-ctr" && r["ciphers_s2c"][1] == "aes128-cbc");
+    CHECK(r["macs_s2c"].size() == 1 && r["host_key"].size() == 2);
 }
 
 int main(int, char** argv0) {
@@ -340,6 +404,31 @@ int main(int, char** argv0) {
         c.disconnect();
     }
 
+    // ssh_kexinit: reads the KEXINIT of the sshd named by SSH_CONNECTION
+    {
+        std::thread server;
+        const int port = fakeSshd(server);
+        CHECK(port > 0);
+        setenv("SSH_CONNECTION", ("127.0.0.1 40000 127.0.0.1 " + std::to_string(port)).c_str(), 1);
+        std::string error;
+        Connection c(buildConnectCommand("local", {{"ansible_connection", "local"}}, &error), logToStderr());
+        c.start();
+        CHECK(waitFor(c, ConnectionState::Connected));
+        checkKexinit(roundTrip(c, {{"op", "ssh_kexinit"}}), port);
+        server.join();
+        // Nothing listening any more
+        auto r = roundTrip(c, {{"op", "ssh_kexinit"}});
+        CHECK(r && !r->value("ok", true));
+        c.disconnect();
+        unsetenv("SSH_CONNECTION");
+        Connection without(buildConnectCommand("local", {{"ansible_connection", "local"}}, &error), logToStderr());
+        without.start();
+        CHECK(waitFor(without, ConnectionState::Connected));
+        r = roundTrip(without, {{"op", "ssh_kexinit"}});
+        CHECK(r && !r->value("ok", true) && r->value("error", "").find("SSH_CONNECTION") != std::string::npos);
+        without.disconnect();
+    }
+
     // Becoming another user through sudo/su answers the password prompt once.
     {
         // fake_become (built next to this test) acts as sudo or su by name.
@@ -365,6 +454,25 @@ int main(int, char** argv0) {
         CHECK(becomeLocal({{"ansible_become_method", "su"}}, "wrong", &detail) ==
               ConnectionState::Failed);
         CHECK(detail.find("Sorry") != std::string::npos);
+        // sudo drops SSH_CONNECTION; the bootstrap passes it on as arguments.
+        for (const char* method : {"sudo", "su"}) {
+            std::thread server;
+            const int port = fakeSshd(server);
+            setenv("SSH_CONNECTION", ("127.0.0.1 40000 127.0.0.1 " + std::to_string(port)).c_str(), 1);
+            BecomeOptions become;
+            become.enabled = true;
+            std::string error;
+            Connection c(buildConnectCommand("local", {{"ansible_connection", "local"}, {"ansible_become_method", method}},
+                                             &error, become),
+                         logToStderr());
+            c.setElevation("s3cret");
+            c.start();
+            CHECK(waitFor(c, ConnectionState::Connected));
+            checkKexinit(roundTrip(c, {{"op", "ssh_kexinit"}}), port);
+            c.disconnect();
+            server.join();
+            unsetenv("SSH_CONNECTION");
+        }
         // Method chosen on the host: sudo on Linux.
         CHECK(becomeLocal({}, "s3cret", &detail) == ConnectionState::Connected);
         // No prompt at all (NOPASSWD): the agent starts right away.
