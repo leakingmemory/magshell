@@ -5,7 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -110,7 +112,8 @@ private:
     void setState(ConnectionState state, std::string detail = {});
     void log(const std::string& line);
     bool writeAll(const std::string& data);  // to the agent: raw, or framed through the su tunnel
-    bool writeRaw(const std::string& data);  // to the transport as it is
+    bool writeRaw(const std::string& data);  // to the transport as it is (queued for the writer)
+    void writerLoop();
     void terminateProcess();
     void sendAgent();
     void wipePassword();
@@ -154,6 +157,16 @@ private:
     std::int64_t tunnelSession_ = 0;
     std::mutex tunnelWriteMutex_;
     std::thread reader_;
+    // Everything for the transport's stdin goes through this queue, in order,
+    // and the writer thread does the (possibly long) blocking writes, so no
+    // caller (the GUI thread least of all) waits for a slow link.
+    std::thread writer_;
+    std::mutex writeQueueMutex_;
+    std::condition_variable writeQueueCv_;
+    std::deque<std::string> writeQueue_;
+    bool writeClose_ = false;  // close stdin once the queue is written
+    bool writerStop_ = false;
+    std::atomic<bool> writeFailed_{false};
     std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
 };
 

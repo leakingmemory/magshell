@@ -266,6 +266,42 @@ int main(int, char** argv0) {
         const auto bad = roundTrip(c, {{"op", "nope"}});
         CHECK(bad && !bad->value("ok", true));
 
+        // Large requests from several threads at once (as a copy's chunks and the
+        // keepalive's pings): the writer thread keeps every one whole and in order.
+        {
+            constexpr int kThreads = 4, kEach = 10;
+            const std::string pad(700 * 1024, 'x');
+            std::mutex m;
+            std::condition_variable cv;
+            int replies = 0, good = 0;
+            std::vector<std::thread> senders;
+            for (int t = 0; t < kThreads; ++t)
+                senders.emplace_back([&, t] {
+                    for (int i = 0; i < kEach; ++i) {
+                        const std::string want = std::to_string(t * 100 + i);
+                        const bool sent = c.request({{"op", "exec"}, {"shell", "echo " + want}, {"pad", pad}},
+                                                    [&, want](const json& r) {
+                            std::lock_guard lock(m);
+                            ++replies;
+                            if (r.value("ok", false) &&
+                                r.value("result", json::object()).value("stdout", "") == want + "\n")
+                                ++good;
+                            cv.notify_one();
+                        });
+                        if (!sent) {
+                            std::lock_guard lock(m);
+                            ++replies;
+                            cv.notify_one();
+                        }
+                    }
+                });
+            for (auto& s : senders) s.join();
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::seconds(60), [&] { return replies == kThreads * kEach; });
+            CHECK(replies == kThreads * kEach);
+            CHECK(good == kThreads * kEach);
+        }
+
         c.disconnect();
         CHECK(waitFor(c, ConnectionState::Disconnected));
     }

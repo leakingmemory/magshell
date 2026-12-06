@@ -342,6 +342,13 @@ Connection::~Connection() {
     disconnect();
     terminateProcess();
     if (reader_.joinable()) reader_.join();
+    // The transport is gone, so a write still in progress fails (EPIPE) and the writer sees this.
+    {
+        std::lock_guard lock(writeQueueMutex_);
+        writerStop_ = true;
+    }
+    writeQueueCv_.notify_all();
+    if (writer_.joinable()) writer_.join();
 }
 
 void Connection::start() {
@@ -359,6 +366,7 @@ void Connection::start() {
         return;
     }
     child_ = std::move(child);
+    writer_ = std::thread(&Connection::writerLoop, this);
     setState(ConnectionState::Connecting);
 
     // ssh buffers this until the remote loader reads it. Through sudo/su it has
@@ -369,7 +377,14 @@ void Connection::start() {
 }
 
 void Connection::disconnect() {
-    if (child_) child_->closeStdin();
+    // Closing stdin makes the agent exit; after what is already queued, so nothing is cut off.
+    if (child_) {
+        {
+            std::lock_guard lock(writeQueueMutex_);
+            writeClose_ = true;
+        }
+        writeQueueCv_.notify_all();
+    }
     std::lock_guard lock(mutex_);
     if (!disconnectRequested_) {
         disconnectRequested_ = true;
@@ -544,8 +559,42 @@ bool Connection::keepalive() {
 }
 
 bool Connection::writeRaw(const std::string& data) {
-    // false once the remote side is gone; the reader thread reports that
-    return child_ && child_->write(data);
+    // false once the remote side is gone (the reader thread reports that, and
+    // fails the requests still waiting for replies)
+    if (!child_ || writeFailed_) return false;
+    {
+        std::lock_guard lock(writeQueueMutex_);
+        if (writeClose_ || writerStop_) return false;
+        writeQueue_.push_back(data);
+    }
+    writeQueueCv_.notify_one();
+    return true;
+}
+
+void Connection::writerLoop() {
+    std::unique_lock lock(writeQueueMutex_);
+    while (true) {
+        writeQueueCv_.wait(lock, [this] { return !writeQueue_.empty() || writeClose_ || writerStop_; });
+        if (!writeQueue_.empty()) {
+            std::string data = std::move(writeQueue_.front());
+            writeQueue_.pop_front();
+            lock.unlock();
+            if (!writeFailed_ && !child_->write(data)) writeFailed_ = true;
+            // Passwords and answers pass through here too: leave no copy behind.
+            std::fill(data.begin(), data.end(), '\0');
+            lock.lock();
+            continue;
+        }
+        if (writerStop_) return;
+        if (writeClose_) {
+            lock.unlock();
+            child_->closeStdin();
+            lock.lock();
+            // Nothing more will be written; wait to be stopped.
+            writeQueueCv_.wait(lock, [this] { return writerStop_; });
+            return;
+        }
+    }
 }
 
 bool Connection::writeAll(const std::string& data) {
