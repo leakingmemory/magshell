@@ -4,6 +4,7 @@
 #include "Gluster.h"
 
 #include <algorithm>
+#include <ctime>
 #include <map>
 #include <set>
 
@@ -72,6 +73,9 @@ struct Volume {
     std::vector<Brick> bricks;
     std::set<std::string> servers;  // inventory hosts with a brick, or lower-case brick server names
     std::vector<GlusterNode> clients;
+    // Entries that can't be read through a mount, or gluster lists as split-brain:
+    // path -> what was seen, and by whom.
+    std::map<std::string, std::pair<std::string, std::set<std::string>>> damaged;
 };
 
 class Builder {
@@ -211,6 +215,11 @@ private:
                     if (const std::string port = text(p, "port"); port != "N/A") rt.port = port;
                     if (const std::string pid = text(p, "pid"); pid != "N/A") rt.pid = pid;
                 }
+            const json splitBrain = sv->value("split_brain", json::object());
+            for (const auto& [vol, bricks] : splitBrain.items())
+                for (const auto& b : bricks)
+                    for (const auto& e : b.value("entries", json::array()))
+                        splitBrain_[vol][e.get<std::string>()].insert(text(b, "host"));
             const json heal = sv->value("heal", json::object());
             for (const auto& [vol, bricks] : heal.items())
                 for (const auto& b : bricks) {
@@ -268,6 +277,16 @@ private:
                 addDetail(c, "via " + v);
                 if (m.contains("error")) raise(c, StorageSeverity::Fail);
                 else usage(c, m);
+                std::vector<std::pair<std::string, std::string>> bad;
+                const json entries = m.value("entries", json::object());
+                for (const auto& p : entries.value("problems", json::array()))
+                    bad.emplace_back("/" + text(p, "name"), text(p, "error"));
+                if (!bad.empty()) {
+                    addDetail(c, std::to_string(bad.size()) + " entr" + (bad.size() == 1 ? "y" : "ies") +
+                                     " can't be read");
+                    raise(c, StorageSeverity::Fail);
+                }
+                if (entries.contains("incomplete")) addDetail(c, text(entries, "incomplete"));
 
                 Volume* vol = volumeFor(volName, servers);
                 if (!vol) {
@@ -278,6 +297,11 @@ private:
                     volumes_.push_back(std::move(orphan));
                     vol = &volumes_.back();
                 }
+                for (const auto& [path, error] : bad) {
+                    auto& d = vol->damaged[path];
+                    if (d.first.empty()) d.first = error;
+                    d.second.insert(host);
+                }
                 vol->clients.push_back(std::move(c));
             }
     }
@@ -285,6 +309,8 @@ private:
     GlusterNode volumeNode(Volume& v, const std::set<std::string>&) {
         GlusterNode n;
         n.name = v.name;
+        n.volume = v.name;
+        n.bricksInOrder = v.fromCli;
         n.kind = v.type.empty() ? "volume" : v.type + (v.layout.empty() ? "" : " " + v.layout);
         n.state = v.status;
         if (!v.status.empty() && v.status != "Started") raise(n, StorageSeverity::Fail);
@@ -340,6 +366,40 @@ private:
             }
             raise(n, bricks.severity);
             n.children.push_back(std::move(bricks));
+        }
+        // Gluster's own split-brain list (with root on a server), with what the clients saw.
+        if (const auto sb = splitBrain_.find(v.name); sb != splitBrain_.end())
+            for (const auto& [entry, bricks] : sb->second) {
+                auto& d = v.damaged[entry];
+                std::string by;
+                for (const auto& b : bricks) by += (by.empty() ? "" : ", ") + b;
+                d.first = d.first.empty() ? "split-brain (listed by " + by + ")"
+                                          : d.first + "; split-brain (listed by " + by + ")";
+            }
+        if (!v.damaged.empty()) {
+            GlusterNode damaged;
+            damaged.name = "damaged entries";
+            damaged.kind = std::to_string(v.damaged.size()) + " entr" + (v.damaged.size() == 1 ? "y" : "ies");
+            damaged.volume = v.name;
+            for (const auto& [path, seen] : v.damaged) {
+                GlusterNode e;
+                e.name = path;
+                e.kind = path.rfind("<gfid:", 0) == 0 ? "entry (gfid only)" : "entry";
+                e.state = seen.first;
+                e.volume = v.name;
+                if (path.rfind("<gfid:", 0) != 0) e.entry = path;
+                if (!seen.second.empty()) {
+                    std::string by;
+                    for (const auto& h : seen.second) by += (by.empty() ? "" : ", ") + h;
+                    addDetail(e, "seen by " + by);
+                }
+                addDetail(e, "Investigate compares the bricks' copies");
+                raise(e, StorageSeverity::Fail);
+                raise(damaged, e.severity);
+                damaged.children.push_back(std::move(e));
+            }
+            raise(n, damaged.severity);
+            n.children.push_back(std::move(damaged));
         }
         if (!v.clients.empty()) {
             GlusterNode clients;
@@ -401,6 +461,7 @@ private:
     std::map<std::string, std::set<std::string>> processOn_;  // host -> "volume|path" of its brick processes
     std::vector<std::string> servers_;
     std::set<std::string> needSuperuser_;
+    std::map<std::string, std::map<std::string, std::set<std::string>>> splitBrain_;  // volume -> entry -> bricks
     std::vector<std::string> notes_;
 };
 
@@ -408,6 +469,134 @@ private:
 
 GlusterReport buildGlusterReport(const std::vector<std::pair<std::string, json>>& hosts) {
     return Builder(hosts).build();
+}
+
+std::vector<BrickVersion> parseBrickVersions(const std::string& inventoryHost, const json& r) {
+    std::vector<BrickVersion> out;
+    for (const auto& b : r.value("bricks", json::array())) {
+        BrickVersion v;
+        v.inventory = inventoryHost;
+        v.server = text(b, "host");
+        v.brick = text(b, "brick");
+        v.running = b.value("running", false);
+        v.exists = b.value("exists", false);
+        v.root = r.value("root", false);
+        v.type = text(b, "type");
+        v.error = text(b, "error");
+        v.incomplete = text(b, "incomplete");
+        v.gfid = text(b, "gfid");
+        v.mode = text(b, "mode");
+        v.files = b.value("files", 0ull);
+        v.dirs = b.value("dirs", 0ull);
+        v.bytes = b.value("bytes", 0ull);
+        v.unreadable = b.value("unreadable", 0ull);
+        v.mtime = b.value("mtime", 0LL);
+        v.newest = b.value("newest", 0LL);
+        v.newestPath = text(b, "newest_path");
+        const json afr = b.value("afr", json::object());
+        for (const auto& [client, counts] : afr.items()) {
+            std::vector<std::uint32_t> c;
+            for (const auto& n : counts) c.push_back(n.get<std::uint32_t>());
+            v.afr.emplace_back(client, std::move(c));
+        }
+        out.push_back(std::move(v));
+    }
+    return out;
+}
+
+std::string localTimeText(long long epoch) {
+    if (epoch <= 0) return "";
+    const std::time_t t = static_cast<std::time_t>(epoch);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm);
+    return buf;
+}
+
+std::vector<InspectFinding> compareBrickVersions(const std::vector<BrickVersion>& versions,
+                                                 const std::vector<std::string>& brickOrder) {
+    std::vector<InspectFinding> out;
+    auto add = [&](StorageSeverity s, std::string t) { out.push_back({s, std::move(t)}); };
+    std::vector<const BrickVersion*> present, missing;
+    for (const auto& v : versions) {
+        if (!v.error.empty()) add(StorageSeverity::Warn, v.name() + ": " + v.error);
+        else (v.exists ? present : missing).push_back(&v);
+    }
+    if (present.empty()) {
+        if (!missing.empty()) add(StorageSeverity::Warn, "no brick has it");
+        return out;
+    }
+    for (const auto* v : missing) add(StorageSeverity::Fail, "missing on " + v->name());
+    std::set<std::string> types, gfids;
+    for (const auto* v : present) {
+        types.insert(v->type);
+        if (!v->gfid.empty()) gfids.insert(v->gfid);
+    }
+    if (types.size() > 1) add(StorageSeverity::Fail, "the bricks hold different kinds of entry under this name (type split-brain)");
+    if (gfids.size() > 1)
+        add(StorageSeverity::Fail, "the bricks hold different files under this name: their gfids differ (gfid split-brain)");
+
+    // AFR: a brick's pending changes against another brick of the replica.
+    auto brickName = [&](const std::string& client) {
+        const auto dash = client.rfind("-client-");
+        if (dash == std::string::npos || brickOrder.empty()) return client;
+        const std::size_t i = static_cast<std::size_t>(std::stoul(client.substr(dash + 8)));
+        return i < brickOrder.size() ? brickOrder[i] : client;
+    };
+    std::set<std::pair<std::string, std::string>> blames;  // (blamer, blamed)
+    for (const auto* v : present)
+        for (const auto& [client, counts] : v->afr) {
+            if (counts.size() != 3 || (counts[0] == 0 && counts[1] == 0 && counts[2] == 0)) continue;
+            const std::string blamed = brickName(client);
+            if (blamed == v->name()) continue;
+            std::string what;
+            const char* kinds[] = {"data", "metadata", "entry"};
+            for (int k = 0; k < 3; ++k)
+                if (counts[k]) what += (what.empty() ? "" : ", ") + std::to_string(counts[k]) + " " + kinds[k];
+            add(StorageSeverity::Warn, v->name() + " has changes " + blamed + " hasn't got (" + what + ")");
+            blames.insert({v->name(), blamed});
+        }
+    for (const auto& [a, b] : blames)
+        if (a < b && blames.count({b, a}))
+            add(StorageSeverity::Fail, a + " and " + b + " each have changes the other hasn't: split-brain; "
+                                                         "pick the copy to keep (gluster volume heal ... split-brain)");
+
+    // Which copy changed last, and do they agree on contents.
+    const BrickVersion* newest = present.front();
+    bool same = true;
+    for (const auto* v : present) {
+        if (v->newest > newest->newest) newest = v;
+        if (v->files != present.front()->files || v->dirs != present.front()->dirs ||
+            v->bytes != present.front()->bytes)
+            same = false;
+    }
+    if (present.size() > 1) {
+        if (same) {
+            add(StorageSeverity::Ok, "the copies have the same number of files and bytes");
+        } else {
+            add(StorageSeverity::Warn, "the copies differ in files or size");
+        }
+        for (const auto* v : present)
+            if (newest->newest - v->newest > 3600)
+                add(StorageSeverity::Warn, v->name() + " stopped changing " + localTimeText(v->newest) + ", " +
+                                               std::to_string((newest->newest - v->newest + 43200) / 86400) +
+                                               " days before " + newest->name());
+    }
+    bool partial = false, noRoot = false;
+    for (const auto* v : present) {
+        partial = partial || !v->incomplete.empty() || v->unreadable > 0;
+        noRoot = noRoot || !v->root;
+    }
+    if (partial) add(StorageSeverity::Warn, "some copies couldn't be read in full: the counts are lower bounds");
+    if (noRoot)
+        add(StorageSeverity::Ok, "superuser connections to the servers also compare gfids and pending changes "
+                                 "(the trusted.* attributes)");
+    return out;
 }
 
 }  // namespace magshell

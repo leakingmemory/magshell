@@ -9,6 +9,8 @@
 #include <wx/clipbrd.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
+#include <wx/msgdlg.h>
+#include <wx/textdlg.h>
 
 namespace magshell {
 
@@ -19,8 +21,9 @@ wxString u(const std::string& s) { return wxString::FromUTF8(s); }
 enum Column { ColName, ColKind, ColHost, ColState, ColSize, ColUsed, ColUsage, ColDetail };
 
 struct ItemData : wxClientData {
-    explicit ItemData(const GlusterNode* n) : node(n) {}
+    ItemData(const GlusterNode* n, const GlusterNode* s) : node(n), section(s) {}
     const GlusterNode* node;
+    const GlusterNode* section;  // the volume (or servers) it is under
 };
 
 const char* mark(StorageSeverity s) {
@@ -57,7 +60,7 @@ GlusterDialog::GlusterDialog(wxWindow* parent, const wxString& what, std::vector
     tree_->AppendColumn("Name", FromDIP(280));
     tree_->AppendColumn("Kind", FromDIP(150));
     tree_->AppendColumn("Inventory host", FromDIP(140));
-    tree_->AppendColumn("State", FromDIP(110));
+    tree_->AppendColumn("State", FromDIP(220));
     tree_->AppendColumn("Size", FromDIP(80), wxALIGN_RIGHT);
     tree_->AppendColumn("Used", FromDIP(80), wxALIGN_RIGHT);
     tree_->AppendColumn("Usage", FromDIP(140));
@@ -69,6 +72,9 @@ GlusterDialog::GlusterDialog(wxWindow* parent, const wxString& what, std::vector
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     auto* refresh = new wxButton(this, wxID_REFRESH, "&Refresh");
     auto* copy = new wxButton(this, wxID_COPY, "&Copy Report");
+    investigate_ = new wxButton(this, wxID_ANY, "&Investigate...");
+    investigate_->SetToolTip("Compare the bricks' copies of the selected entry (or a path you give) in depth");
+    buttons->Add(investigate_, 0, wxRIGHT, 6);
     buttons->Add(refresh, 0, wxRIGHT, 6);
     buttons->Add(copy);
     buttons->AddStretchSpacer();
@@ -83,7 +89,12 @@ GlusterDialog::GlusterDialog(wxWindow* parent, const wxString& what, std::vector
     SetEscapeId(wxID_CLOSE);
     CentreOnParent();
 
-    tree_->Bind(wxEVT_TREELIST_SELECTION_CHANGED, [this](wxTreeListEvent&) { showDetail(); });
+    tree_->Bind(wxEVT_TREELIST_SELECTION_CHANGED, [this](wxTreeListEvent&) {
+        showDetail();
+        updateButtons();
+    });
+    tree_->Bind(wxEVT_TREELIST_ITEM_ACTIVATED, [this](wxTreeListEvent&) { investigate(); });
+    investigate_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { investigate(); });
     refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         setLoading();
         if (onRefresh) onRefresh();
@@ -124,7 +135,7 @@ void GlusterDialog::rebuild() {
 
     tree_->Freeze();
     tree_->DeleteAllItems();
-    for (const auto& s : report_.sections) addNode(tree_->GetRootItem(), s);
+    for (const auto& s : report_.sections) addNode(tree_->GetRootItem(), s, &s);
     tree_->Thaw();
 
     std::size_t volumes = 0, count = 0;
@@ -143,10 +154,49 @@ void GlusterDialog::rebuild() {
     status_->SetForegroundColour(count ? wxColour(205, 40, 40) : wxNullColour);
     Layout();
     showDetail();
+    updateButtons();
 }
 
-void GlusterDialog::addNode(wxTreeListItem parent, const GlusterNode& n) {
-    const wxTreeListItem item = tree_->AppendItem(parent, u(mark(n.severity) + n.name), -1, -1, new ItemData(&n));
+void GlusterDialog::updateButtons() {
+    const wxTreeListItem sel = tree_->GetSelection();
+    const auto* data = sel.IsOk() ? dynamic_cast<ItemData*>(tree_->GetItemData(sel)) : nullptr;
+    investigate_->Enable(data && data->section && !data->section->volume.empty());
+}
+
+void GlusterDialog::investigate() {
+    const wxTreeListItem sel = tree_->GetSelection();
+    const auto* data = sel.IsOk() ? dynamic_cast<ItemData*>(tree_->GetItemData(sel)) : nullptr;
+    if (!data || !data->section || data->section->volume.empty() || !onInvestigate) return;
+    const GlusterNode& volume = *data->section;
+    std::string path = data->node->entry;
+    if (path.empty()) {
+        wxTextEntryDialog ask(this, u("Path inside volume " + volume.volume + " to compare on its bricks:"),
+                              "Investigate", "/");
+        if (ask.ShowModal() != wxID_OK) return;
+        path = ask.GetValue().Trim().Trim(false).utf8_string();
+        if (path.empty()) return;
+        if (path[0] != '/') path = "/" + path;
+    }
+    // The hosts with its bricks, and the bricks in the volume's order when known.
+    std::vector<std::string> hosts, order;
+    for (const auto& c : volume.children)
+        if (c.name == "bricks")
+            for (const auto& b : c.children) {
+                if (volume.bricksInOrder) order.push_back(b.name);
+                if (!b.host.empty() && std::find(hosts.begin(), hosts.end(), b.host) == hosts.end())
+                    hosts.push_back(b.host);
+            }
+    if (hosts.empty()) {
+        wxMessageBox(u("None of " + volume.volume + "'s bricks is on a host in this selection."), "Investigate",
+                     wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    onInvestigate(volume.volume, path, hosts, order);
+}
+
+void GlusterDialog::addNode(wxTreeListItem parent, const GlusterNode& n, const GlusterNode* section) {
+    const wxTreeListItem item =
+        tree_->AppendItem(parent, u(mark(n.severity) + n.name), -1, -1, new ItemData(&n, section));
     tree_->SetItemText(item, ColKind, u(n.kind));
     tree_->SetItemText(item, ColHost, u(n.host));
     tree_->SetItemText(item, ColState, u(n.state));
@@ -154,7 +204,7 @@ void GlusterDialog::addNode(wxTreeListItem parent, const GlusterNode& n) {
     if (n.used) tree_->SetItemText(item, ColUsed, u(formatBytes(*n.used)));
     tree_->SetItemText(item, ColUsage, u(bar(n)));
     tree_->SetItemText(item, ColDetail, u(n.detail));
-    for (const auto& c : n.children) addNode(item, c);
+    for (const auto& c : n.children) addNode(item, c, section);
     if (!n.children.empty()) tree_->Expand(item);
 }
 

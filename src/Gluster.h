@@ -25,6 +25,11 @@ struct GlusterNode {
     std::optional<std::uint64_t> size, used, avail;
     StorageSeverity severity = StorageSeverity::Ok;  // its own, or passed up from below
     std::vector<GlusterNode> children;
+
+    // What Investigate looks at: the volume, and a path in it ("" for a volume,
+    // or an entry known only by its gfid).
+    std::string volume, entry;
+    bool bricksInOrder = false;  // a volume's bricks are in the volume's order (from the gluster CLI)
 };
 
 struct GlusterReport {
@@ -37,5 +42,32 @@ struct GlusterReport {
 // view: each volume with its bricks (on which inventory host, as their names
 // and addresses tell) and the clients that mount it, and the servers' peers.
 GlusterReport buildGlusterReport(const std::vector<std::pair<std::string, nlohmann::json>>& hosts);
+
+// One brick's copy of an entry, from the agent's `gluster_inspect`.
+struct BrickVersion {
+    std::string inventory;  // the host that reported it
+    std::string server, brick;
+    bool running = false, exists = false, root = false;
+    std::string type, error, incomplete, gfid, mode;
+    std::uint64_t files = 0, dirs = 0, bytes = 0, unreadable = 0;
+    long long mtime = 0, newest = 0;
+    std::string newestPath;
+    std::vector<std::pair<std::string, std::vector<std::uint32_t>>> afr;  // client name -> data, metadata, entry
+    std::string name() const { return server + ":" + brick; }
+};
+std::vector<BrickVersion> parseBrickVersions(const std::string& inventoryHost, const nlohmann::json& result);
+
+struct InspectFinding {
+    StorageSeverity severity;
+    std::string text;
+};
+// What the bricks' versions of an entry say about it. `brickOrder` is the
+// volume's bricks as "server:path" in order (afr's client-N is the Nth), or
+// empty when it isn't known.
+std::vector<InspectFinding> compareBrickVersions(const std::vector<BrickVersion>& versions,
+                                                 const std::vector<std::string>& brickOrder);
+
+// "2026-11-18 05:06"
+std::string localTimeText(long long epoch);
 
 }  // namespace magshell

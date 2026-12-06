@@ -27,6 +27,7 @@
 #include "ContainersDialog.h"
 #include "NetworkDialog.h"
 #include "GlusterDialog.h"
+#include "BrickInspectDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -154,6 +155,7 @@ private:
     void openNetworkDialog();
     void openGlusterDialog();
     void readGluster(std::uint64_t dialogId);
+    void readBricks(std::uint64_t dialogId, const std::string& volume, const std::string& path);
     void readNetwork(std::uint64_t dialogId);
     void readContainers(std::uint64_t dialogId);
     void readStorage(std::uint64_t dialogId);
@@ -213,6 +215,7 @@ private:
     std::map<std::uint64_t, wxWeakRef<ContainersDialog>> containerDialogs_;
     std::map<std::uint64_t, wxWeakRef<NetworkDialog>> networkDialogs_;
     std::map<std::uint64_t, wxWeakRef<GlusterDialog>> glusterDialogs_;
+    std::map<std::uint64_t, wxWeakRef<BrickInspectDialog>> brickDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;

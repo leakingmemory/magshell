@@ -1644,6 +1644,59 @@ def _gluster_heal(text):
     return bricks
 
 
+def _entry_problems(path, timeout=10.0, limit=10000):
+    """The entries at the top of a mount that can't be looked at (split-brain,
+    a brick gone: "Transport endpoint is not connected", "Input/output
+    error"), in a thread so a hung mount can't hold the agent up."""
+    import errno as errno_mod
+    import time
+    result = {"problems": [], "checked": 0, "done": False}
+
+    def run():
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    if result["checked"] >= limit:
+                        result["truncated"] = True
+                        break
+                    result["checked"] += 1
+                    try:
+                        os.lstat(entry.path)
+                    except OSError as e:
+                        result["problems"].append({"name": entry.name,
+                                                   "errno": errno_mod.errorcode.get(e.errno, str(e.errno)),
+                                                   "error": e.strerror or str(e)})
+        except OSError as e:
+            result["error"] = e.strerror or str(e)
+        result["done"] = True
+
+    t = threading.Thread(target=run)
+    t.daemon = True
+    t.start()
+    t.join(timeout)
+    out = {"problems": list(result["problems"]), "checked": result["checked"]}
+    if not result["done"]:
+        out["incomplete"] = "the listing didn't finish in %d s" % timeout
+    for k in ("error", "truncated"):
+        if k in result:
+            out[k] = result[k]
+    return out
+
+
+def _gluster_split_brain(text):
+    """`gluster volume heal VOL info split-brain`: per brick, the entries listed."""
+    bricks, cur = [], None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Brick "):
+            host, _, path = s[len("Brick "):].partition(":")
+            cur = {"host": host, "path": path, "entries": []}
+            bricks.append(cur)
+        elif cur is not None and (s.startswith("/") or s.startswith("<gfid:")):
+            cur["entries"].append(s)
+    return bricks
+
+
 def op_glusterfs(req):
     """GlusterFS as this host takes part: the volumes it mounts (and what the
     servers' names resolve to here), and, if it is a server, its bricks,
@@ -1663,6 +1716,7 @@ def op_glusterfs(req):
         u = usage.get(m["target"])
         if isinstance(u, dict):
             entry.update(u)
+            entry["entries"] = _entry_problems(m["target"])
         else:
             entry["error"] = "not responding" if u is None else u
         result["mounts"].append(entry)
@@ -1696,6 +1750,10 @@ def op_glusterfs(req):
                                                  "info", "summary"], timeout=30)
                         if not err:
                             server["heal"][v["name"]] = _gluster_heal(out)
+                        out, err = _tool_output(["gluster", "--mode=script", "volume", "heal", v["name"],
+                                                 "info", "split-brain"], timeout=30)
+                        if not err:
+                            server.setdefault("split_brain", {})[v["name"]] = _gluster_split_brain(out)
                 for p in server["peers"]:
                     names.add(p["hostname"])
                     names.update(p["other_names"])
@@ -1704,6 +1762,118 @@ def op_glusterfs(req):
         server["resolved"] = {n: _resolve(n) for n in sorted(names)}
         result["server"] = server
     return result
+
+
+def _brick_xattrs(path):
+    """trusted.gfid and trusted.afr.* of an entry on a brick (root only):
+    the afr ones are a brick's pending data/metadata/entry changes it holds
+    against another brick of the replica."""
+    out = {}
+    if not hasattr(os, "listxattr"):
+        return out
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except OSError:
+        return out
+    for n in names:
+        if n == "trusted.gfid" or n.startswith("trusted.afr."):
+            try:
+                v = os.getxattr(path, n, follow_symlinks=False)
+            except OSError:
+                continue
+            if n == "trusted.gfid" and len(v) == 16:
+                h = v.hex()
+                out["gfid"] = "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+            elif n.startswith("trusted.afr.") and len(v) == 12:
+                counts = struct.unpack(">III", v)
+                if n != "trusted.afr.dirty":
+                    out.setdefault("afr", {})[n[len("trusted.afr."):]] = list(counts)
+                elif any(counts):
+                    out["dirty"] = list(counts)
+    return out
+
+
+def _walk_brick_entry(path, timeout=60.0, limit=2000000, skip_top=()):
+    """Files, directories, bytes and the newest modification under `path`
+    on a brick, without following links."""
+    import time
+    st = os.lstat(path)
+    info = {"type": "directory" if stat_mod.S_ISDIR(st.st_mode) else "file" if stat_mod.S_ISREG(st.st_mode)
+            else "symlink" if stat_mod.S_ISLNK(st.st_mode) else "other",
+            "mtime": int(st.st_mtime), "uid": st.st_uid, "gid": st.st_gid, "mode": "%o" % stat_mod.S_IMODE(st.st_mode),
+            "files": 0, "dirs": 0, "bytes": 0, "newest": int(st.st_mtime), "newest_path": "", "unreadable": 0}
+    info.update(_brick_xattrs(path))
+    if info["type"] != "directory":
+        info["files"], info["bytes"] = 1, st.st_size
+        return info
+    deadline = time.time() + timeout
+    seen = 0
+
+    def onerror(e):
+        info["unreadable"] += 1
+
+    for root, dirs, files in os.walk(path, onerror=onerror):
+        if root == path and skip_top:
+            dirs[:] = [d for d in dirs if d not in skip_top]
+        for name in dirs + files:
+            seen += 1
+            if seen > limit or time.time() > deadline:
+                info["incomplete"] = "stopped after %d entries (%s)" % (
+                    seen - 1, "limit" if seen > limit else "%d s" % timeout)
+                return info
+            full = os.path.join(root, name)
+            try:
+                s = os.lstat(full)
+            except OSError:
+                info["unreadable"] += 1
+                continue
+            if stat_mod.S_ISDIR(s.st_mode):
+                info["dirs"] += 1
+            else:
+                info["files"] += 1
+                info["bytes"] += s.st_size
+            if s.st_mtime > info["newest"]:
+                info["newest"], info["newest_path"] = int(s.st_mtime), os.path.relpath(full, path)
+    return info
+
+
+def op_gluster_inspect(req):
+    """One entry (a path inside a volume) as each of this host's bricks of
+    that volume holds it, to compare the bricks' versions."""
+    volume = str(req.get("volume") or "")
+    rel = str(req.get("path") or "").strip("/")
+    norm = os.path.normpath(rel) if rel else ""
+    if not volume or norm.startswith("..") or os.path.isabs(norm) or norm.split(os.sep)[0] == ".glusterfs":
+        raise ValueError("a path inside the volume, please")
+    bricks = {}
+    for p in _gluster_processes():
+        if p["kind"] == "brick" and p["volume"] == volume:
+            bricks[p["path"]] = {"host": p["host"], "running": True}
+    own = set(_own_addresses())
+    for v in _gluster_layout():
+        if v["name"] != volume:
+            continue
+        for b in v["bricks"]:
+            if b["path"] not in bricks and own.intersection(_resolve(b["host"])):
+                bricks[b["path"]] = {"host": b["host"], "running": False}
+    out = []
+    for path, b in sorted(bricks.items()):
+        entry = {"host": b["host"], "brick": path, "running": b["running"]}
+        target = os.path.join(path, norm) if norm else path
+        if not os.path.lexists(target):
+            entry["exists"] = False
+            if not os.access(path, os.X_OK):
+                entry["error"] = "can't look inside the brick (permission denied)"
+        else:
+            entry["exists"] = True
+            try:
+                # The brick's root also holds .glusterfs: a hard link of every file.
+                entry.update(_walk_brick_entry(target, timeout=float(req.get("timeout") or 60),
+                                               skip_top=() if norm else (".glusterfs",)))
+            except OSError as e:
+                entry["error"] = e.strerror or str(e)
+        out.append(entry)
+    return {"volume": volume, "path": "/" + norm if norm else "/", "bricks": out, "root": os.geteuid() == 0}
 
 OPS = {
     "ping": op_ping,
@@ -1716,6 +1886,7 @@ OPS = {
     "containers": op_containers,
     "network": op_network,
     "glusterfs": op_glusterfs,
+    "gluster_inspect": op_gluster_inspect,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,

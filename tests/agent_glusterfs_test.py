@@ -166,5 +166,96 @@ check(m[0]["backup_servers"] == ["Storage2.esxi2"] and m[0]["resolved"]["Storage
       "backup server resolved")
 check(m[0]["used"] == 10, "mount usage")
 
+# Entries at the top of a mount that can't be looked at.
+import errno
+base = tempfile.mkdtemp(prefix="magshell-gluster-", dir=sys.argv[2] if len(sys.argv) > 2 else None)
+try:
+    for d in ("jenkins", "eldata", "mastodon-redis"):
+        os.makedirs(os.path.join(base, "mount", d))
+    real_lstat = os.lstat
+
+    def lstat(path, *a, **k):
+        if os.path.basename(path) in ("jenkins", "mastodon-redis"):
+            raise OSError(errno.ENOTCONN, "Transport endpoint is not connected")
+        return real_lstat(path, *a, **k)
+
+    os.lstat = lstat
+    try:
+        res = agent["_entry_problems"](os.path.join(base, "mount"))
+    finally:
+        os.lstat = real_lstat
+    check(res["checked"] == 3 and "incomplete" not in res, "entries checked %r" % res)
+    check(sorted(p["name"] for p in res["problems"]) == ["jenkins", "mastodon-redis"], "problem entries")
+    check(res["problems"][0]["errno"] == "ENOTCONN" and "not connected" in res["problems"][0]["error"], "errno")
+
+    # Bricks: the same entry on two bricks of this host, one a little different.
+    for brick, extra in (("b1", 0), ("b2", 1)):
+        d = os.path.join(base, brick, "jenkins", "jobs")
+        os.makedirs(d)
+        for i in range(3 + extra):
+            with open(os.path.join(d, "f%d" % i), "w") as f:
+                f.write("x" * 100)
+        os.utime(os.path.join(d, "f0"), (1796000000 + extra, 1796000000 + extra))
+    os.makedirs(os.path.join(base, "b1", ".glusterfs"))
+    agent["_gluster_processes"] = lambda: [
+        {"kind": "brick", "volume": "gv0", "host": "Storage.esxi2", "path": os.path.join(base, "b1"), "pid": 1},
+        {"kind": "brick", "volume": "other", "host": "Storage.esxi2", "path": "/nowhere", "pid": 2}]
+    agent["_gluster_layout"] = lambda base_dir="/var/lib/glusterd/vols": [
+        {"name": "gv0", "bricks": [{"host": "Storage.esxi2", "path": os.path.join(base, "b2")},
+                                   {"host": "Storage2.esxi2", "path": "/data/brick1/gv0"}]}]
+    agent["_own_addresses"] = lambda: ["10.55.1.101"]
+    agent["_resolve"] = lambda name: {"Storage.esxi2": ["10.55.1.101"], "Storage2.esxi2": ["10.55.1.105"]}.get(name, [])
+    r = agent["op_gluster_inspect"]({"volume": "gv0", "path": "/jenkins"})
+    check(r["path"] == "/jenkins" and len(r["bricks"]) == 2, "inspect bricks %r" % r)
+    b1, b2 = sorted(r["bricks"], key=lambda b: b["brick"])
+    check(b1["running"] and not b2["running"] and b1["exists"] and b2["exists"], "running / exists")
+    check(b1["type"] == "directory" and b1["files"] == 3 and b1["dirs"] == 1 and b1["bytes"] == 300, "b1 %r" % b1)
+    check(b2["files"] == 4 and b2["bytes"] == 400, "b2 %r" % b2)
+    check(b1["newest"] >= b1["mtime"] and b1["newest_path"].startswith("jobs"), "newest")
+    os.makedirs(os.path.join(base, "b1", ".glusterfs", "00", "11"))
+    with open(os.path.join(base, "b1", ".glusterfs", "00", "11", "gfid-link"), "w") as f:
+        f.write("y" * 1000)
+    r = agent["op_gluster_inspect"]({"volume": "gv0", "path": "/"})
+    root1 = sorted(r["bricks"], key=lambda b: b["brick"])[0]
+    check(root1["files"] == 3 and root1["bytes"] == 300, ".glusterfs left out at the root %r" % root1)
+    r = agent["op_gluster_inspect"]({"volume": "gv0", "path": "missing"})
+    check(all(not b["exists"] for b in r["bricks"]), "missing entry")
+    for bad in ("../etc", "/../../etc", ".glusterfs/00"):
+        try:
+            agent["op_gluster_inspect"]({"volume": "gv0", "path": bad})
+            check(False, "refused %s" % bad)
+        except ValueError:
+            pass
+finally:
+    shutil.rmtree(base)
+
+# gfid and AFR changelogs, as root would read them.
+real = (getattr(os, "listxattr", None), getattr(os, "getxattr", None))
+os.listxattr = lambda path, follow_symlinks=True: ["trusted.gfid", "trusted.afr.gv0-client-1", "trusted.afr.dirty",
+                                                   "user.other"]
+os.getxattr = lambda path, name, follow_symlinks=True: {
+    "trusted.gfid": bytes.fromhex("5c7e2a7e1d1b4c8e9a513f1a9f0c2b11"),
+    "trusted.afr.gv0-client-1": bytes.fromhex("000000030000000000000001"),
+    "trusted.afr.dirty": bytes(12)}[name]
+try:
+    x = agent["_brick_xattrs"]("/x")
+finally:
+    os.listxattr, os.getxattr = real
+check(x == {"gfid": "5c7e2a7e-1d1b-4c8e-9a51-3f1a9f0c2b11", "afr": {"gv0-client-1": [3, 0, 1]}}, "xattrs %r" % x)
+
+SB = """Brick Storage.esxi2:/data/brick1/gv0
+/jenkins
+<gfid:aaaaaaaa-1111-2222-3333-444444444444>
+Status: Connected
+Number of entries in split-brain: 2
+
+Brick Storage2.esxi2:/data/brick1/gv0
+Status: Connected
+Number of entries in split-brain: 0
+"""
+sb = agent["_gluster_split_brain"](SB)
+check(sb[0]["entries"] == ["/jenkins", "<gfid:aaaaaaaa-1111-2222-3333-444444444444>"] and sb[1]["entries"] == [],
+      "split-brain entries")
+
 print("all tests passed" if failures == 0 else "%d failures" % failures)
 sys.exit(1 if failures else 0)

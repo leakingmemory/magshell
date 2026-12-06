@@ -14,6 +14,7 @@
 
 #include "Gluster.h"
 
+class wxButton;
 class wxStaticText;
 
 namespace magshell {
@@ -34,12 +35,18 @@ public:
     const std::vector<std::string>& hosts() const { return hosts_; }
 
     std::function<void()> onRefresh;
+    // Compare the bricks' copies of `path` in `volume`; `hosts` hold its bricks.
+    std::function<void(const std::string& volume, const std::string& path, const std::vector<std::string>& hosts,
+                       const std::vector<std::string>& brickOrder)>
+        onInvestigate;
 
     std::string report() const;
 
 private:
     void rebuild();
-    void addNode(wxTreeListItem parent, const GlusterNode& node);
+    void addNode(wxTreeListItem parent, const GlusterNode& node, const GlusterNode* section);
+    void investigate();
+    void updateButtons();
     void showDetail();
 
     std::vector<std::string> hosts_;
@@ -49,6 +56,7 @@ private:
     wxTreeListCtrl* tree_ = nullptr;
     wxStaticText* status_ = nullptr;
     wxStaticText* detail_ = nullptr;
+    wxButton* investigate_ = nullptr;
 };
 
 }  // namespace magshell

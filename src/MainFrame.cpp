@@ -1393,6 +1393,15 @@ void MainFrame::openGlusterDialog() {
     auto* dlg = new GlusterDialog(this, what, hosts);
     glusterDialogs_[id] = dlg;
     dlg->onRefresh = [this, id] { readGluster(id); };
+    dlg->onInvestigate = [this, dlg](const std::string& volume, const std::string& path,
+                                     const std::vector<std::string>& hosts, const std::vector<std::string>& order) {
+        const std::uint64_t bid = nextKeyDialog_++;
+        auto* b = new BrickInspectDialog(dlg, volume, path, hosts, order);
+        brickDialogs_[bid] = b;
+        b->onRefresh = [this, bid, volume, path] { readBricks(bid, volume, path); };
+        b->Show();
+        readBricks(bid, volume, path);
+    };
     dlg->Show();
     readGluster(id);
 }
@@ -1427,6 +1436,42 @@ void MainFrame::readGluster(std::uint64_t dialogId) {
             CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
         });
         if (!sent) deliver(host, {"the connection is closing", {}});
+    }
+}
+
+void MainFrame::readBricks(std::uint64_t dialogId, const std::string& volume, const std::string& path) {
+    const auto it = brickDialogs_.find(dialogId);
+    if (it == brickDialogs_.end()) return;
+    BrickInspectDialog* dlg = it->second;
+    if (!dlg) {
+        brickDialogs_.erase(it);
+        return;
+    }
+    auto deliver = [this, dialogId](const std::string& host, const std::string& error, json result) {
+        const auto d = brickDialogs_.find(dialogId);
+        if (d != brickDialogs_.end() && d->second) d->second->setResult(host, error, result);
+    };
+    for (const auto& host : dlg->hosts()) {
+        Connection* conn = connectedConnection(host);
+        if (!conn) {
+            deliver(host, "not connected", {});
+            continue;
+        }
+        const bool sent = conn->request({{"op", "gluster_inspect"}, {"volume", volume}, {"path", path}},
+                                        [this, host, deliver](const json& reply) {
+            std::string error;
+            json result;
+            if (!reply.value("ok", false)) {
+                error = reply.value("error", "request failed");
+                if (error.rfind("ValueError: ", 0) == 0) error.erase(0, 12);
+                if (error.find("unknown op") != std::string::npos)
+                    error = "the host's agent is older than this magshell: reconnect it";
+            } else {
+                result = reply.value("result", json::object());
+            }
+            CallAfter([deliver, host, error, result]() { deliver(host, error, result); });
+        });
+        if (!sent) deliver(host, "the connection is closing", {});
     }
 }
 

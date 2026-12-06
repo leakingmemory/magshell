@@ -139,6 +139,79 @@ int main() {
         CHECK(find(r.sections[1], "Storage2.esxi2")->host.empty());  // not in this selection
     }
 
+    {
+        // Damaged entries: what the clients can't read, and gluster's split-brain list.
+        json k1 = kube("Kube1", "10.55.1.112"), k2 = kube("Kube2", "10.55.1.113", "Storage2.esxi2", "10.55.1.105");
+        k1["mounts"][0]["entries"] = {{"checked", 11}, {"problems", {
+            {{"name", "jenkins"}, {"errno", "ENOTCONN"}, {"error", "Transport endpoint is not connected"}},
+            {{"name", "mastodon-redis"}, {"errno", "ENOTCONN"}, {"error", "Transport endpoint is not connected"}}}}};
+        k2["mounts"][0]["entries"] = {{"checked", 11}, {"problems", {
+            {{"name", "jenkins"}, {"errno", "EIO"}, {"error", "Input/output error"}}}}};
+        json s = storage("Storage.esxi2", "10.55.1.101");
+        s["server"]["split_brain"] = {{"gv0", {{{"host", "Storage.esxi2"}, {"path", "/data/brick1/gv0"},
+                                                {"entries", {"/jenkins", "<gfid:aaaa>"}}}}}};
+        const GlusterReport r = buildGlusterReport({{"Kube1.esxi2", k1}, {"Kube2.esxi2", k2},
+                                                    {"Storage.esxi2", s},
+                                                    {"Storage2.esxi2", storage("Storage2.esxi2", "10.55.1.105")},
+                                                    {"Storage3.esxi2", storage("Storage3.esxi2", "10.55.1.104")}});
+        const GlusterNode& gv0 = r.sections[0];
+        CHECK(gv0.volume == "gv0" && !gv0.bricksInOrder);
+        const GlusterNode* damaged = find(gv0, "damaged entries");
+        CHECK(damaged && damaged->children.size() == 3 && damaged->severity == StorageSeverity::Fail);
+        const GlusterNode* jenkins = find(*damaged, "/jenkins");
+        CHECK(jenkins && jenkins->entry == "/jenkins" && jenkins->volume == "gv0");
+        CHECK(jenkins->state == "Transport endpoint is not connected; split-brain (listed by Storage.esxi2)");
+        CHECK(contains(jenkins->detail, "seen by Kube1.esxi2, Kube2.esxi2"));
+        const GlusterNode* gfidOnly = find(*damaged, "<gfid:aaaa>");
+        CHECK(gfidOnly && gfidOnly->entry.empty() && gfidOnly->kind == "entry (gfid only)");
+        CHECK(contains(find(gv0, "Kube1.esxi2")->detail, "2 entries can't be read"));
+    }
+
+    {
+        // /jenkins on the real bricks (no root): Storage's copy stopped changing two days early.
+        const json storage1 = json::parse(R"J({"volume": "gv0", "path": "/jenkins", "bricks": [{"host": "Storage.esxi2", "brick": "/data/brick1/gv0", "running": true, "exists": true, "type": "directory", "mtime": 1763280000, "uid": 1000, "gid": 1000, "mode": "755", "files": 2496, "dirs": 1040, "bytes": 539307135, "newest": 1763302577, "newest_path": "logs/health-checker.log", "unreadable": 0}], "root": false})J");
+        const json storage2 = json::parse(R"J({"volume": "gv0", "path": "/jenkins", "bricks": [{"host": "Storage2.esxi2", "brick": "/data/brick1/gv0", "running": true, "exists": true, "type": "directory", "mtime": 1763366400, "uid": 1000, "gid": 1000, "mode": "755", "files": 2499, "dirs": 1040, "bytes": 539022205, "newest": 1763442385, "newest_path": "logs/slaves/JenkinsWorker/slave.log", "unreadable": 0}], "root": false})J");
+        const json storage3 = json::parse(R"J({"volume": "gv0", "path": "/jenkins", "bricks": [{"host": "Storage3.esxi2", "brick": "/data/brick1/gv0", "running": true, "exists": true, "type": "directory", "mtime": 1763366400, "uid": 1000, "gid": 1000, "mode": "755", "files": 2497, "dirs": 1041, "bytes": 539308559, "newest": 1763442385, "newest_path": "logs/slaves/JenkinsWorker/slave.log", "unreadable": 0}], "root": false})J");
+        std::vector<BrickVersion> v;
+        for (const auto& [h, j] : {std::pair{"Storage.esxi2", storage1}, {"Storage2.esxi2", storage2},
+                                   {"Storage3.esxi2", storage3}})
+            for (auto& b : parseBrickVersions(h, j)) v.push_back(std::move(b));
+        CHECK(v.size() == 3 && v[0].name() == "Storage.esxi2:/data/brick1/gv0" && v[0].files == 2496);
+        CHECK(v[1].newestPath == "logs/slaves/JenkinsWorker/slave.log" && !v[1].root);
+        const auto f = compareBrickVersions(v, {});
+        auto has = [&](StorageSeverity sev, const std::string& t) {
+            for (const auto& x : f)
+                if (x.severity == sev && contains(x.text, t)) return true;
+            return false;
+        };
+        CHECK(has(StorageSeverity::Warn, "the copies differ in files or size"));
+        CHECK(has(StorageSeverity::Warn, "Storage.esxi2:/data/brick1/gv0 stopped changing"));
+        CHECK(has(StorageSeverity::Warn, "2 days before Storage2.esxi2:/data/brick1/gv0"));
+        CHECK(has(StorageSeverity::Ok, "superuser connections to the servers also compare gfids"));
+        CHECK(!has(StorageSeverity::Fail, ""));
+
+        // As root: they blame each other, a gfid differs, one copy is gone.
+        for (auto& b : v) b.root = true;
+        v[0].gfid = "11111111-0000-0000-0000-000000000000";
+        v[1].gfid = "22222222-0000-0000-0000-000000000000";
+        v[0].afr = {{"gv0-client-1", {3, 0, 1}}};
+        v[1].afr = {{"gv0-client-0", {2, 0, 0}}, {"gv0-client-1", {0, 0, 0}}};
+        v[2].exists = false;
+        const auto g = compareBrickVersions(v, {"Storage.esxi2:/data/brick1/gv0", "Storage2.esxi2:/data/brick1/gv0",
+                                                "Storage3.esxi2:/data/brick1/gv0"});
+        auto has2 = [&](StorageSeverity sev, const std::string& t) {
+            for (const auto& x : g)
+                if (x.severity == sev && contains(x.text, t)) return true;
+            return false;
+        };
+        CHECK(has2(StorageSeverity::Fail, "missing on Storage3.esxi2:/data/brick1/gv0"));
+        CHECK(has2(StorageSeverity::Fail, "gfid split-brain"));
+        CHECK(has2(StorageSeverity::Warn, "Storage.esxi2:/data/brick1/gv0 has changes Storage2.esxi2:/data/brick1/gv0 "
+                                          "hasn't got (3 data, 1 entry)"));
+        CHECK(has2(StorageSeverity::Fail, "each have changes the other hasn't: split-brain"));
+        CHECK(!has2(StorageSeverity::Ok, "superuser connections"));
+    }
+
     if (failures == 0) std::cout << "all tests passed\n";
     return failures == 0 ? 0 : 1;
 }
