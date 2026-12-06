@@ -21,6 +21,7 @@
 #include "InventoryEditor.h"
 #include "KeysDialog.h"
 #include "SshAgent.h"
+#include "AccountsDialog.h"
 #include "SshAuditDialog.h"
 
 class wxTextCtrl;
@@ -141,6 +142,8 @@ private:
     void onQuit(wxCommandEvent&);
     void onAbout(wxCommandEvent&);
     void onListKeys(wxCommandEvent&);
+    void openAccountsDialog();
+    void readAccounts(std::uint64_t dialogId);
     // Opens a keys dialog for the selection; `add` starts the add-key flow.
     void openKeysDialog(bool add);
     void appendKeys(std::uint64_t dialogId, const std::vector<KeysDialog::Append>& edits);
@@ -191,6 +194,7 @@ private:
     KeyTarget keyTarget(std::uint64_t dialogId, const std::string& entry) const;
     std::uint64_t nextKeyDialog_ = 1;
     std::map<std::uint64_t, wxWeakRef<SshAuditDialog>> auditDialogs_;
+    std::map<std::uint64_t, wxWeakRef<AccountsDialog>> accountDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;

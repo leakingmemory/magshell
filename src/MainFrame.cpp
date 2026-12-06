@@ -58,6 +58,7 @@ enum {
     ID_NextHost,
     ID_ListKeys,
     ID_AddKey,
+    ID_AuditAccounts,
     ID_PrevHost,
     ID_AuditSsh,
     ID_AddGroup,
@@ -183,6 +184,9 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     keysMenu->Append(ID_AddKey, "&Add Key...",
                      "Add a public key to ~/.ssh/authorized_keys on the selected connected hosts");
     keysMenu->AppendSeparator();
+    keysMenu->Append(ID_AuditAccounts, "Audit Login &Accounts...",
+                     "Show which accounts have a password and which can log in, on the selected hosts "
+                     "connected as superuser");
     keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
                      "Check that the selected connected hosts use a post-quantum key exchange and "
                      "offer no ciphers or MACs with known flaws");
@@ -287,6 +291,7 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, &MainFrame::onConnect, this, ID_Connect);
     Bind(wxEVT_MENU, &MainFrame::onListKeys, this, ID_ListKeys);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openKeysDialog(true); }, ID_AddKey);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAccountsDialog(); }, ID_AuditAccounts);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAuditDialog(); }, ID_AuditSsh);
     Bind(wxEVT_MENU, &MainFrame::onConnectSuperuser, this, ID_ConnectSuperuser);
     Bind(wxEVT_MENU, &MainFrame::onDisconnect, this, ID_Disconnect);
@@ -1350,6 +1355,72 @@ void MainFrame::openKeysDialog(bool add) {
     };
     dlg->Show();
     readKeys(id);
+}
+
+void MainFrame::openAccountsDialog() {
+    const std::vector<std::string> hosts = selectedHosts();
+    std::size_t elevated = 0;
+    for (const auto& h : hosts) elevated += stateOf(h) == ConnectionState::Connected && elevated_.count(h);
+    if (elevated == 0) {
+        wxMessageBox("Auditing login accounts reads the password database, which needs a superuser connection.\n\n"
+                     "None of the selected hosts are connected as superuser: use Connect as Superuser first.",
+                     "Login Accounts", wxOK | wxICON_INFORMATION, this);
+        return;
+    }
+    wxString what;
+    if (const wxTreeItemId item = tree_->GetSelection(); item.IsOk())
+        if (const auto* data = dynamic_cast<ItemData*>(tree_->GetItemData(item)))
+            what = wxString::FromUTF8(data->name);
+    const std::uint64_t id = nextKeyDialog_++;
+    auto* dlg = new AccountsDialog(this, what, hosts);
+    accountDialogs_[id] = dlg;
+    dlg->onRefresh = [this, id] { readAccounts(id); };
+    dlg->Show();
+    readAccounts(id);
+}
+
+void MainFrame::readAccounts(std::uint64_t dialogId) {
+    const auto it = accountDialogs_.find(dialogId);
+    if (it == accountDialogs_.end()) return;
+    AccountsDialog* dlg = it->second;
+    if (!dlg) {
+        accountDialogs_.erase(it);
+        return;
+    }
+    // Delivered on the GUI thread, if the dialog is still open.
+    auto deliver = [this, dialogId](const std::string& host, AccountsDialog::HostResult r) {
+        const auto d = accountDialogs_.find(dialogId);
+        if (d != accountDialogs_.end() && d->second) d->second->setResult(host, std::move(r));
+    };
+    for (const auto& host : dlg->hosts()) {
+        Connection* conn = connectedConnection(host);
+        if (!conn) {
+            deliver(host, {"not connected", {}, true});
+            continue;
+        }
+        if (!elevated_.count(host)) {
+            deliver(host, {"connected as a normal user: connect as superuser to audit its accounts", {}, true});
+            continue;
+        }
+        const bool sent = conn->request({{"op", "accounts_audit"}}, [this, host, deliver](const json& reply) {
+            // On the connection's thread: parse here, hand over on the GUI thread.
+            AccountsDialog::HostResult r;
+            if (!reply.value("ok", false)) {
+                r.error = reply.value("error", "request failed");
+                if (r.error.rfind("ValueError: ", 0) == 0) r.error.erase(0, 12);
+                if (r.error.find("unknown op") != std::string::npos)
+                    r.error = "the host's agent is older than this magshell: reconnect it";
+            } else {
+                try {
+                    r.accounts = parseHostAccounts(reply.value("result", json::object()));
+                } catch (const std::exception& e) {
+                    r.error = std::string("unexpected reply: ") + e.what();
+                }
+            }
+            CallAfter([deliver, host, r = std::move(r)]() mutable { deliver(host, std::move(r)); });
+        });
+        if (!sent) deliver(host, {"the connection is closing", {}});
+    }
 }
 
 KeysDialog* MainFrame::keyDialog(std::uint64_t dialogId) {

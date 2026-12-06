@@ -408,10 +408,10 @@ def op_authorized_keys(req):
             "sha256": hashlib.sha256(data).hexdigest(), "utf8": utf8}
 
 
-def _sshd_keys_settings():
-    """(AuthorizedKeysFile patterns, where they came from, AuthorizedKeysCommand)
-    as sshd uses them: from `sshd -T` when that works (needs root), else
-    OpenSSH's defaults. Match blocks aren't taken into account."""
+def _sshd_config():
+    """sshd's effective settings from `sshd -T` (needs root): {lower-case
+    keyword: [values]}, and where they came from; ({}, reason) if that fails.
+    Match blocks aren't taken into account."""
     for sshd in ("/usr/sbin/sshd", "/usr/local/sbin/sshd", "/sbin/sshd"):
         if not os.access(sshd, os.X_OK):
             continue
@@ -420,21 +420,27 @@ def _sshd_keys_settings():
                                     stderr=subprocess.DEVNULL)
             out, _ = proc.communicate(timeout=15)
         except Exception:
-            break
+            return {}, "could not run " + sshd + " -T"
         if proc.returncode != 0:
-            break
-        files, command = None, ""
+            return {}, sshd + " -T failed"
+        config = {}
         for line in out.decode("utf-8", "replace").splitlines():
             key, _, value = line.partition(" ")
-            key, value = key.lower(), value.strip()
-            if key == "authorizedkeysfile" and value and value != "none":
-                files = value.split()
-            elif key == "authorizedkeyscommand" and value != "none":
-                command = value
-        if files:
-            return files, sshd + " -T", command
-        break
-    return [".ssh/authorized_keys", ".ssh/authorized_keys2"], "OpenSSH defaults", ""
+            if key:
+                config.setdefault(key.lower(), []).append(value.strip())
+        return config, sshd + " -T"
+    return {}, "no sshd found"
+
+
+def _sshd_keys_settings():
+    """(AuthorizedKeysFile patterns, where they came from, AuthorizedKeysCommand)
+    as sshd uses them, else OpenSSH's defaults."""
+    config, source = _sshd_config()
+    files = " ".join(config.get("authorizedkeysfile", [])).split()
+    command = " ".join(v for v in config.get("authorizedkeyscommand", []) if v != "none")
+    if files and files != ["none"]:
+        return files, source, command
+    return [".ssh/authorized_keys", ".ssh/authorized_keys2"], "OpenSSH defaults", command
 
 
 def _expand_keys_pattern(pattern, pw):
@@ -711,12 +717,151 @@ def op_ssh_kexinit(req):
     return result
 
 
+
+# ---------------------------------------------------------------- login accounts
+
+_HASH_SCHEMES = {"1": "md5", "2": "bcrypt", "2a": "bcrypt", "2b": "bcrypt", "2x": "bcrypt", "2y": "bcrypt",
+                 "3": "nthash", "5": "sha256", "6": "sha512", "7": "scrypt", "y": "yescrypt",
+                 "gy": "gost-yescrypt", "sha1": "sha1", "md5": "sun-md5"}
+
+
+def _password_state(field):
+    """(state, scheme, lock) of a password field, without passing the hash on:
+    state is set, empty, locked or disabled; lock is "!" (Linux passwd -l),
+    "*LOCKED*" (FreeBSD pw lock) or ""."""
+    if field is None:
+        return "unknown", "", ""
+    if field == "":
+        return "empty", "", ""
+    lock = ""
+    if field.startswith("*LOCKED*"):
+        lock, field = "*LOCKED*", field[len("*LOCKED*"):]
+    elif field.startswith("!"):
+        lock, field = "!", field.lstrip("!")
+    if field in ("", "*", "x", "*NP*", "NP") or field.startswith("*"):
+        return ("locked" if lock else "disabled"), "", lock
+    if field.startswith("$"):
+        scheme = _HASH_SCHEMES.get(field.split("$")[1], "unknown")
+    elif field.startswith("_"):
+        scheme = "bsdi-des"
+    elif len(field) == 13:
+        scheme = "des"
+    else:
+        scheme = "unknown"
+    return ("locked" if lock else "set"), scheme, lock
+
+
+def _shadow_entries():
+    """{user: {password, changed, max_days, inactive_days, expires}} from
+    /etc/shadow (Linux) or /etc/master.passwd (FreeBSD); times in epoch seconds."""
+    out = {}
+    day = 86400
+
+    def num(v):
+        try:
+            return int(v)
+        except ValueError:
+            return None
+
+    if os.path.exists("/etc/master.passwd"):
+        with open("/etc/master.passwd", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.rstrip("\n").split(":")
+                if len(p) < 10 or line.startswith("#"):
+                    continue
+                change, expire = num(p[5]), num(p[6])
+                out[p[0]] = {"password": p[1], "changed": None, "max_days": None, "inactive_days": None,
+                             "password_expires": change or None, "expires": expire or None}
+        return out
+    with open("/etc/shadow", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            p = line.rstrip("\n").split(":")
+            if len(p) < 8:
+                continue
+            last, mx, inactive, expire = num(p[2]), num(p[4]), num(p[6]), num(p[7])
+            out[p[0]] = {"password": p[1],
+                         "changed": last * day if last else None,
+                         "max_days": mx if mx is not None and mx < 99999 else None,
+                         "inactive_days": inactive,
+                         "password_expires": (last + mx) * day if last and mx is not None and mx < 99999 else None,
+                         "expires": expire * day if expire else None}
+    return out
+
+
+def _login_shells():
+    try:
+        with open("/etc/shells", encoding="utf-8", errors="replace") as f:
+            return {l.strip() for l in f if l.strip() and not l.startswith("#")}
+    except OSError:
+        return None
+
+
+def op_accounts_audit(req):
+    """Every account's login facts (needs root): shell, password state and
+    scheme (never the hash), password and account expiry, groups, the number
+    of authorized keys, and sshd's login settings."""
+    import grp
+    import pwd
+    import time
+    if os.geteuid() != 0:
+        raise ValueError("auditing login accounts needs a superuser connection")
+    shadow = _shadow_entries()
+    shells = _login_shells()
+    patterns = _sshd_keys_settings()[0]
+    config, source = _sshd_config()
+    members = {}
+    for g in grp.getgrall():
+        for m in g.gr_mem:
+            members.setdefault(m, set()).add(g.gr_name)
+    gid_names = {g.gr_gid: g.gr_name for g in grp.getgrall()}
+
+    accounts, seen = [], set()
+    for pw in pwd.getpwall():
+        if pw.pw_name in seen:
+            continue
+        seen.add(pw.pw_name)
+        sh = shadow.get(pw.pw_name, {})
+        state, scheme, lock = _password_state(sh.get("password", pw.pw_passwd if pw.pw_passwd not in ("x", "*") else None))
+        base = os.path.basename(pw.pw_shell or "")
+        if shells is None:  # no /etc/shells: only what is recognisably a shell
+            shell_ok = base.endswith("sh") or base in ("fish", "nu", "xonsh", "elvish")
+        else:
+            shell_ok = pw.pw_shell in shells
+        shell_ok = shell_ok and base not in ("nologin", "false", "true")
+        keys = 0
+        for pattern in patterns:
+            path = _expand_keys_pattern(pattern, pw)
+            try:
+                with open(path, "rb") as f:
+                    for line in f.read(MAX_KEYS_FILE).split(b"\n"):
+                        line = line.strip()
+                        if line and not line.startswith(b"#"):
+                            keys += 1
+            except (IOError, OSError):
+                pass
+        groups = set(members.get(pw.pw_name, set()))
+        if pw.pw_gid in gid_names:
+            groups.add(gid_names[pw.pw_gid])
+        accounts.append({"user": pw.pw_name, "uid": pw.pw_uid, "gid": pw.pw_gid, "gecos": pw.pw_gecos,
+                         "home": pw.pw_dir, "shell": pw.pw_shell, "shell_ok": shell_ok,
+                         "password": state, "scheme": scheme, "lock": lock,
+                         "changed": sh.get("changed"), "max_days": sh.get("max_days"),
+                         "password_expires": sh.get("password_expires"), "expires": sh.get("expires"),
+                         "groups": sorted(groups), "keys": keys})
+    wanted = ("passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication",
+              "pubkeyauthentication", "usepam", "permitrootlogin", "permitemptypasswords", "allowusers",
+              "allowgroups", "denyusers", "denygroups", "authenticationmethods")
+    return {"accounts": accounts, "now": int(time.time()), "sshd_source": source,
+            "sshd": {k: config[k] for k in wanted if k in config}, "system": platform.system()}
+
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
     "authorized_keys_comment": op_authorized_keys_comment,
     "authorized_keys_append": op_authorized_keys_append,
     "authorized_keys_all": op_authorized_keys_all,
+    "accounts_audit": op_accounts_audit,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,
