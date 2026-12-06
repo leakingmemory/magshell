@@ -5,25 +5,36 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <csignal>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <thread>
+
+#include "ChildProcess.h"  // platform helpers
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
-
 extern char** environ;
+#endif
 
 namespace magshell {
 
@@ -34,26 +45,93 @@ constexpr unsigned char kIdentitiesAnswer = 12;   // SSH_AGENT_IDENTITIES_ANSWER
 
 using Clock = std::chrono::steady_clock;
 
-int msLeft(Clock::time_point deadline) {
-    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    return left > 0 ? static_cast<int>(left) : 0;
-}
+// A connection to an agent: a Unix socket, or on Windows a named pipe
+// (the OpenSSH agent service listens on \\.\pipe\openssh-ssh-agent).
+class AgentChannel {
+public:
+    AgentChannel() = default;
+    AgentChannel(const AgentChannel&) = delete;
+    AgentChannel& operator=(const AgentChannel&) = delete;
+    ~AgentChannel() { close(); }
 
-// Reads exactly n bytes before the deadline.
-bool readFully(int fd, unsigned char* buf, std::size_t n, Clock::time_point deadline) {
-    std::size_t got = 0;
-    while (got < n) {
-        pollfd p{fd, POLLIN, 0};
-        const int r = poll(&p, 1, msLeft(deadline));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        const ssize_t k = read(fd, buf + got, n - got);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) return false;
-        got += static_cast<std::size_t>(k);
+#ifdef _WIN32
+    bool open(const std::string& path, std::string* error) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring wpath(static_cast<std::size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), n);
+        h_ = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h_ == INVALID_HANDLE_VALUE) {
+            if (error) *error = path + ": cannot connect (error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        return true;
     }
-    return true;
-}
+    bool send(const void* data, std::size_t n) {
+        DWORD written = 0;
+        return WriteFile(h_, data, static_cast<DWORD>(n), &written, nullptr) && written == n;
+    }
+    // The agent service answers promptly; the deadline isn't enforced on pipes.
+    bool readFully(unsigned char* buf, std::size_t n, Clock::time_point) {
+        std::size_t got = 0;
+        while (got < n) {
+            DWORD k = 0;
+            if (!ReadFile(h_, buf + got, static_cast<DWORD>(n - got), &k, nullptr) || k == 0) return false;
+            got += k;
+        }
+        return true;
+    }
+    void close() {
+        if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
+        h_ = INVALID_HANDLE_VALUE;
+    }
+
+private:
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+#else
+    bool open(const std::string& path, std::string* error) {
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        if (path.size() >= sizeof addr.sun_path) {
+            if (error) *error = "socket path too long";
+            return false;
+        }
+        std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd_ < 0 || connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+            if (error) *error = path + ": " + std::strerror(errno);
+            close();
+            return false;
+        }
+        return true;
+    }
+    bool send(const void* data, std::size_t n) {
+        return ::send(fd_, data, n, MSG_NOSIGNAL) == static_cast<ssize_t>(n);
+    }
+    // Reads exactly n bytes before the deadline.
+    bool readFully(unsigned char* buf, std::size_t n, Clock::time_point deadline) {
+        std::size_t got = 0;
+        while (got < n) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+            pollfd p{fd_, POLLIN, 0};
+            const int r = poll(&p, 1, left > 0 ? static_cast<int>(left) : 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            const ssize_t k = read(fd_, buf + got, n - got);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) return false;
+            got += static_cast<std::size_t>(k);
+        }
+        return true;
+    }
+    void close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+    }
+
+private:
+    int fd_ = -1;
+#endif
+};
 
 std::uint32_t be32(const unsigned char* p) {
     return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | p[3];
@@ -78,49 +156,48 @@ std::string keyBlobType(const std::string& blob) {
     return wireString(blob, pos, &type) ? type : std::string();
 }
 
-std::optional<std::vector<AgentIdentity>> listAgentIdentities(const std::string& socketPath, std::string* error,
-                                                              std::chrono::milliseconds timeout) {
-    auto fail = [&](std::string msg) -> std::optional<std::vector<AgentIdentity>> {
+namespace {
+
+// Sends SSH_AGENTC_REQUEST_IDENTITIES and returns the answer's body (type byte first).
+std::optional<std::string> requestIdentities(const std::string& socketPath, std::chrono::milliseconds timeout,
+                                             std::string* error) {
+    auto fail = [&](std::string msg) -> std::optional<std::string> {
         if (error) *error = std::move(msg);
         return std::nullopt;
     };
     if (socketPath.empty()) return fail("SSH_AUTH_SOCK is not set");
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (socketPath.size() >= sizeof addr.sun_path) return fail("socket path too long");
-    std::memcpy(addr.sun_path, socketPath.c_str(), socketPath.size() + 1);
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return fail(std::string("socket: ") + std::strerror(errno));
+    AgentChannel channel;
+    std::string openError;
+    if (!channel.open(socketPath, &openError)) return fail(openError);
     const auto deadline = Clock::now() + timeout;
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-        const std::string err = socketPath + ": " + std::strerror(errno);
-        close(fd);
-        return fail(err);
-    }
     const unsigned char request[] = {0, 0, 0, 1, kRequestIdentities};
     unsigned char header[4];
-    if (send(fd, request, sizeof request, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof request) ||
-        !readFully(fd, header, sizeof header, deadline)) {
-        close(fd);
-        return fail("no answer from the agent");
-    }
+    if (!channel.send(request, sizeof request) || !channel.readFully(header, sizeof header, deadline))
+        return fail(socketPath + ": no answer from the agent");
     const std::uint32_t length = be32(header);
-    if (length < 5 || length > 1024 * 1024) {
-        close(fd);
-        return fail("not an ssh agent");
-    }
+    if (length < 5 || length > 1024 * 1024) return fail(socketPath + ": not an ssh agent");
     std::string body(length, '\0');
-    const bool ok = readFully(fd, reinterpret_cast<unsigned char*>(body.data()), length, deadline);
-    close(fd);
-    if (!ok || static_cast<unsigned char>(body[0]) != kIdentitiesAnswer) return fail("not an ssh agent");
+    if (!channel.readFully(reinterpret_cast<unsigned char*>(body.data()), length, deadline) ||
+        static_cast<unsigned char>(body[0]) != kIdentitiesAnswer)
+        return fail(socketPath + ": not an ssh agent");
+    return body;
+}
 
-    const std::uint32_t count = be32(reinterpret_cast<const unsigned char*>(body.data()) + 1);
+}  // namespace
+
+std::optional<std::vector<AgentIdentity>> listAgentIdentities(const std::string& socketPath, std::string* error,
+                                                              std::chrono::milliseconds timeout) {
+    const auto body = requestIdentities(socketPath, timeout, error);
+    if (!body) return std::nullopt;
+    const std::uint32_t count = be32(reinterpret_cast<const unsigned char*>(body->data()) + 1);
     std::vector<AgentIdentity> ids;
     std::size_t pos = 5;
     for (std::uint32_t i = 0; i < count; ++i) {
         AgentIdentity id;
-        if (!wireString(body, pos, &id.blob) || !wireString(body, pos, &id.comment))
-            return fail("malformed answer from the agent");
+        if (!wireString(*body, pos, &id.blob) || !wireString(*body, pos, &id.comment)) {
+            if (error) *error = "malformed answer from the agent";
+            return std::nullopt;
+        }
         ids.push_back(std::move(id));
     }
     return ids;
@@ -174,56 +251,17 @@ std::optional<PrivateKeyInfo> inspectPrivateKey(const std::string& text) {
 
 AgentStatus probeAgent(const std::string& socketPath, std::chrono::milliseconds timeout) {
     AgentStatus st;
-    if (socketPath.empty()) {
-        st.error = "SSH_AUTH_SOCK is not set";
-        return st;
-    }
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    if (socketPath.size() >= sizeof addr.sun_path) {
-        st.error = "socket path too long";
-        return st;
-    }
-    std::memcpy(addr.sun_path, socketPath.c_str(), socketPath.size() + 1);
-
-    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        st.error = std::string("socket: ") + std::strerror(errno);
-        return st;
-    }
-    const auto deadline = Clock::now() + timeout;
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-        st.error = socketPath + ": " + std::strerror(errno);
-        close(fd);
-        return st;
-    }
-    const unsigned char request[] = {0, 0, 0, 1, kRequestIdentities};
-    unsigned char header[5];
-    if (send(fd, request, sizeof request, MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof request) ||
-        !readFully(fd, header, sizeof header, deadline)) {
-        st.error = socketPath + ": no answer from the agent";
-        close(fd);
-        return st;
-    }
-    const std::uint32_t length = be32(header);
-    unsigned char count[4];
-    if (header[4] != kIdentitiesAnswer || length < 5 || length > 256 * 1024 ||
-        !readFully(fd, count, sizeof count, deadline)) {
-        st.error = socketPath + ": not an ssh agent";
-        close(fd);
-        return st;
-    }
-    close(fd);
+    const auto body = requestIdentities(socketPath, timeout, &st.error);
+    if (!body) return st;
     st.reachable = true;
-    st.keys = static_cast<int>(be32(count));
+    st.keys = static_cast<int>(be32(reinterpret_cast<const unsigned char*>(body->data()) + 1));
     return st;
 }
 
 std::map<std::string, std::string> askpassEnvironment() {
-    char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-    if (n <= 0) return {};
-    return {{"SSH_ASKPASS", std::string(buf, static_cast<std::size_t>(n))},
+    const std::string self = selfExecutablePath();
+    if (self.empty()) return {};
+    return {{"SSH_ASKPASS", self},
             {"SSH_ASKPASS_REQUIRE", "force"},  // there's no terminal to ask on anyway
             {"MAGSHELL_ASKPASS", "1"}};
 }
@@ -254,15 +292,32 @@ std::vector<std::string> findPkcs11Providers(const std::string& root) {
 }
 
 std::string agentBaseDir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
     for (const char* var : {"XDG_RUNTIME_DIR", "TMPDIR"}) {
         const char* v = std::getenv(var);
-        struct stat st {};
-        if (v && *v && stat(v, &st) == 0 && S_ISDIR(st.st_mode) && access(v, W_OK) == 0) return v;
+        if (v && *v && fs::is_directory(v, ec)) return v;
     }
-    return "/tmp";
+    const fs::path tmp = fs::temp_directory_path(ec);
+    return ec ? std::string("/tmp") : tmp.string();
 }
 
 SshAgentProcess::~SshAgentProcess() { stop(); }
+
+#ifdef _WIN32
+
+// Windows' OpenSSH agent is a system service ("OpenSSH Authentication
+// Agent"); magshell doesn't run agents of its own there.
+bool SshAgentProcess::start(const std::string&, const std::string&, std::string* error, std::chrono::milliseconds,
+                            const std::map<std::string, std::string>&) {
+    if (error)
+        *error = "magshell can't start its own agent on Windows; start the OpenSSH Authentication Agent service";
+    return false;
+}
+
+void SshAgentProcess::stop() {}
+
+#else
 
 bool SshAgentProcess::start(const std::string& program, const std::string& baseDir, std::string* error,
                             std::chrono::milliseconds timeout, const std::map<std::string, std::string>& env) {
@@ -357,6 +412,8 @@ void SshAgentProcess::stop() {
     dir_.clear();
 }
 
+#endif
+
 }  // namespace magshell
 
 namespace magshell {
@@ -369,15 +426,19 @@ void AgentSession::use(const std::string& upstream) {
     upstream_ = upstream;
     if (proxy_ && proxy_->running()) {
         proxy_->setUpstream(upstream);
-        setenv("SSH_AUTH_SOCK", proxy_->socketPath().c_str(), 1);
+        setEnvironmentVariable("SSH_AUTH_SOCK", proxy_->socketPath());
     } else {
-        setenv("SSH_AUTH_SOCK", upstream.c_str(), 1);
+        setEnvironmentVariable("SSH_AUTH_SOCK", upstream);
     }
 }
 
 std::string AgentSession::ensure() {
     const char* env = std::getenv("SSH_AUTH_SOCK");
-    const std::string sock = env ? env : "";
+    std::string sock = env ? env : "";
+#ifdef _WIN32
+    // Windows' OpenSSH talks to its agent service here unless told otherwise.
+    if (sock.empty()) sock = "\\\\.\\pipe\\openssh-ssh-agent";
+#endif
     const AgentStatus st = probeAgent(sock);
     std::string note;
     if (st.reachable) {
@@ -408,7 +469,7 @@ bool AgentSession::startPrivate(std::string* error) {
     auto agent = std::make_unique<SshAgentProcess>();
     if (!agent->start(program_, agentBaseDir(), error, std::chrono::seconds(5), agentEnv_)) return false;
     use(agent->socketPath());
-    setenv("SSH_AGENT_PID", std::to_string(agent->pid()).c_str(), 1);
+    setEnvironmentVariable("SSH_AGENT_PID", std::to_string(agent->pid()));
     own_ = std::move(agent);  // replaces (and stops) an earlier private agent
     return true;
 }
@@ -419,8 +480,8 @@ bool AgentSession::returnToSession(std::string* error) {
         return false;
     }
     use(sessionSock_);
-    if (sessionPid_) setenv("SSH_AGENT_PID", sessionPid_->c_str(), 1);
-    else unsetenv("SSH_AGENT_PID");
+    if (sessionPid_) setEnvironmentVariable("SSH_AGENT_PID", *sessionPid_);
+    else unsetEnvironmentVariable("SSH_AGENT_PID");
     own_.reset();
     return true;
 }

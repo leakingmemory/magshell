@@ -4,11 +4,22 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -116,6 +127,75 @@ std::string quote(const std::string& v) {
         out += c;
     }
     return out + "\"";
+}
+
+// Replaces `path` with `text` atomically: a temporary file beside it is
+// written, flushed to disk and renamed over it, so readers see the old or
+// the new file, never half of one. Returns an error, or empty.
+std::string replaceFile(const fs::path& path, const std::string& text, bool exists) {
+    const fs::path dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
+#ifdef _WIN32
+    (void)exists;
+    const fs::path tmp = dir / (path.filename().wstring() + L".magshell-tmp");
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return path.string() + ": cannot write a temporary file (error " + std::to_string(GetLastError()) + ")";
+    std::size_t done = 0;
+    bool ok = true;
+    while (ok && done < text.size()) {
+        DWORD n = 0;
+        ok = WriteFile(h, text.data() + done, static_cast<DWORD>(text.size() - done), &n, nullptr) && n > 0;
+        done += n;
+    }
+    ok = ok && FlushFileBuffers(h);
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        DeleteFileW(tmp.c_str());
+        return path.string() + ": cannot save (error " + std::to_string(code) + ")";
+    }
+    return {};
+#else
+    std::string tmpl = (dir / ("." + path.filename().string() + ".magshell-XXXXXX")).string();
+    const int fd = mkstemp(tmpl.data());
+    if (fd < 0) return path.string() + ": " + std::strerror(errno);
+    auto fail = [&](const std::string& what) {
+        const std::string err = path.string() + ": " + what + ": " + std::strerror(errno);
+        close(fd);
+        unlink(tmpl.c_str());
+        return err;
+    };
+    // Keep the original's owner and permissions.
+    struct stat st {};
+    mode_t mode = 0644;
+    if (exists && stat(path.c_str(), &st) == 0) {
+        mode = st.st_mode & 07777;
+        if (fchown(fd, st.st_uid, st.st_gid) != 0 && errno != EPERM) return fail("chown");
+    }
+    if (fchmod(fd, mode) != 0) return fail("chmod");
+    std::size_t done = 0;
+    while (done < text.size()) {
+        const ssize_t n = write(fd, text.data() + done, text.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return fail("write");
+        done += static_cast<std::size_t>(n);
+    }
+    if (fsync(fd) != 0) return fail("fsync");
+    if (close(fd) != 0) {
+        unlink(tmpl.c_str());
+        return path.string() + ": close: " + std::strerror(errno);
+    }
+    if (rename(tmpl.c_str(), path.c_str()) != 0) {
+        const std::string err = path.string() + ": rename: " + std::strerror(errno);
+        unlink(tmpl.c_str());
+        return err;
+    }
+    if (const int d = open(dir.c_str(), O_RDONLY | O_DIRECTORY); d >= 0) {
+        fsync(d);
+        close(d);
+    }
+    return {};
+#endif
 }
 
 }  // namespace
@@ -325,45 +405,7 @@ std::string InventoryEditor::save() {
 
     for (auto& f : files_) {
         if (f.text == f.disk) continue;
-        // Replaced atomically: a temporary file beside it, renamed over it.
-        const fs::path dir = f.path.has_parent_path() ? f.path.parent_path() : fs::path(".");
-        std::string tmpl = (dir / ("." + f.path.filename().string() + ".magshell-XXXXXX")).string();
-        const int fd = mkstemp(tmpl.data());
-        if (fd < 0) return f.path.string() + ": " + std::strerror(errno);
-        auto fail = [&](const std::string& what) {
-            const std::string err = f.path.string() + ": " + what + ": " + std::strerror(errno);
-            close(fd);
-            unlink(tmpl.c_str());
-            return err;
-        };
-        struct stat st {};
-        mode_t mode = 0644;
-        if (f.exists && stat(f.path.c_str(), &st) == 0) {
-            mode = st.st_mode & 07777;
-            if (fchown(fd, st.st_uid, st.st_gid) != 0 && errno != EPERM) return fail("chown");
-        }
-        if (fchmod(fd, mode) != 0) return fail("chmod");
-        std::size_t done = 0;
-        while (done < f.text.size()) {
-            const ssize_t n = write(fd, f.text.data() + done, f.text.size() - done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return fail("write");
-            done += static_cast<std::size_t>(n);
-        }
-        if (fsync(fd) != 0) return fail("fsync");
-        if (close(fd) != 0) {
-            unlink(tmpl.c_str());
-            return f.path.string() + ": close: " + std::strerror(errno);
-        }
-        if (rename(tmpl.c_str(), f.path.c_str()) != 0) {
-            const std::string err = f.path.string() + ": rename: " + std::strerror(errno);
-            unlink(tmpl.c_str());
-            return err;
-        }
-        if (const int d = open(dir.c_str(), O_RDONLY | O_DIRECTORY); d >= 0) {
-            fsync(d);
-            close(d);
-        }
+        if (std::string err = replaceFile(f.path, f.text, f.exists); !err.empty()) return err;
         f.disk = f.text;
         f.exists = true;
     }

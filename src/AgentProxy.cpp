@@ -1,5 +1,36 @@
 #include "AgentProxy.h"
 
+#ifdef _WIN32
+
+// The Windows version (named pipes) is still to come; without it magshell
+// talks to the agent directly and signing isn't queued.
+namespace magshell {
+
+AgentProxy::~AgentProxy() = default;
+
+bool AgentProxy::start(const std::string&, const std::string& upstream, std::string* error) {
+    setUpstream(upstream);
+    if (error) *error = "not available on Windows yet";
+    return false;
+}
+
+void AgentProxy::stop() {}
+void AgentProxy::setUpstream(const std::string& upstream) {
+    std::lock_guard lock(upstreamMutex_);
+    upstream_ = upstream;
+}
+std::string AgentProxy::upstream() const {
+    std::lock_guard lock(upstreamMutex_);
+    return upstream_;
+}
+void AgentProxy::acceptLoop() {}
+void AgentProxy::serve(int, std::uint64_t) {}
+void AgentProxy::reapFinished() {}
+
+}  // namespace magshell
+
+#else
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -206,3 +237,5 @@ void AgentProxy::serve(int client, std::uint64_t id) {
 }
 
 }  // namespace magshell
+
+#endif

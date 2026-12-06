@@ -5,11 +5,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 
-#include "SshAudit.h"  // captureCommand
+#include "ChildProcess.h"  // platform helpers
+#include "SshAudit.h"     // captureCommand
 
 #ifndef MAGSHELL_LIBEXECDIR
 #define MAGSHELL_LIBEXECDIR "/usr/local/libexec"
@@ -185,16 +185,17 @@ std::optional<KeyScan> keyScanFromJson(const std::string& text, std::string* err
 
 std::string keysHelperPath() {
     if (const char* env = std::getenv("MAGSHELL_KEYS_HELPER"); env && *env) return env;
+    const std::string name = executableName("magshell-keys");
     std::vector<fs::path> candidates;
-    char buf[4096];
-    if (const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1); n > 0) {
-        const fs::path dir = fs::path(std::string(buf, static_cast<std::size_t>(n))).parent_path();
-        candidates.push_back(dir / "magshell-keys");
-        candidates.push_back(dir.parent_path() / "libexec" / "magshell" / "magshell-keys");
+    if (const std::string self = selfExecutablePath(); !self.empty()) {
+        const fs::path dir = fs::path(self).parent_path();
+        candidates.push_back(dir / name);
+        candidates.push_back(dir.parent_path() / "libexec" / "magshell" / name);
     }
-    candidates.push_back(fs::path(MAGSHELL_LIBEXECDIR) / "magshell" / "magshell-keys");
+    candidates.push_back(fs::path(MAGSHELL_LIBEXECDIR) / "magshell" / name);
+    std::error_code ec;
     for (const auto& c : candidates)
-        if (access(c.c_str(), X_OK) == 0) return c.string();
+        if (fs::is_regular_file(c, ec)) return c.string();
     return {};
 }
 

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "ChildProcess.h"
 #include "KeyScan.h"
 
 using namespace magshell;
@@ -29,9 +30,9 @@ int main(int argc, char** argv) {
         if (argc == 3) {
             dir = argv[2];
         } else {
-            const char* home = std::getenv("HOME");
-            if (!home || !*home) return reply(keyScanErrorJson("HOME is not set"), 1);
-            dir = std::string(home) + "/.ssh";
+            const std::string home = homeDirectory();
+            if (home.empty()) return reply(keyScanErrorJson("no home directory (HOME is not set)"), 1);
+            dir = home + "/.ssh";
         }
         return reply(keyScanToJson(scanKeyDirectory(dir)), 0);
     }

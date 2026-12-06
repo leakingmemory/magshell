@@ -1,15 +1,12 @@
 #include "SshAudit.h"
 
+#include "ChildProcess.h"
+
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <poll.h>
 #include <sstream>
-#include <sys/wait.h>
-#include <unistd.h>
 
 namespace magshell {
 
@@ -331,60 +328,34 @@ std::optional<std::string> captureCommand(const std::vector<std::string>& argv,
         return std::nullopt;
     };
     if (argv.empty()) return fail("no command");
-    int out[2];
-    if (pipe2(out, O_CLOEXEC) != 0) return fail(std::string("pipe: ") + std::strerror(errno));
-
-    std::vector<char*> args;
-    for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
-    args.push_back(nullptr);
-
-    const pid_t pid = fork();
-    if (pid < 0) {
-        close(out[0]), close(out[1]);
-        return fail(std::string("fork: ") + std::strerror(errno));
-    }
-    if (pid == 0) {
-        const int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) dup2(devnull, 0);
-        dup2(out[1], 1);
-        dup2(out[1], 2);
-        execvp(args[0], args.data());
-        _exit(127);
-    }
-    close(out[1]);
+    ChildProcess child;
+    ChildProcess::Options options;
+    options.argv = argv;
+    options.mergeStderr = true;
+    options.stdinFromNull = true;
+    std::string startError;
+    if (!child.start(options, &startError)) return fail("could not run " + argv[0]);
 
     std::string text;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     bool timedOut = false;
-    for (;;) {
+    while (child.outputOpen()) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (left.count() <= 0) {
             timedOut = true;
             break;
         }
-        pollfd p{out[0], POLLIN, 0};
-        const int n = poll(&p, 1, static_cast<int>(left.count()));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            timedOut = n == 0;
-            break;
-        }
-        char buf[4096];
-        const ssize_t got = read(out[0], buf, sizeof buf);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) break;
-        if (text.size() < (1u << 20)) text.append(buf, static_cast<std::size_t>(got));
+        for (const auto& o : child.read(left))
+            if (text.size() < (1u << 20)) text += o.data;
     }
-    close(out[0]);
-    if (timedOut) kill(pid, SIGKILL);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timedOut) child.kill();
+    const int status = child.wait();
 
     if (timedOut) return fail(argv[0] + " did not finish in time");
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 127 && text.empty())
-        return fail("could not run " + argv[0]);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    const std::string how = ChildProcess::describeExit(status);
+    if (how == "exit status 127" && text.empty()) return fail("could not run " + argv[0]);
+    if (how != "exit status 0") {
         while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
         return fail(argv[0] + " failed" + (text.empty() ? std::string() : ": " + text));
     }

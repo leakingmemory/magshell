@@ -1,20 +1,10 @@
 #include "Connection.h"
 
 #include <cctype>
-#include <cerrno>
-#include <csignal>
 #include <cstring>
 #include <deque>
 
-#include <fcntl.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include "AgentSource.h"
-
-extern char** environ;
 
 using nlohmann::json;
 using Clock = std::chrono::steady_clock;
@@ -127,14 +117,6 @@ std::string base64Decode(const std::string& in) {
     return out;
 }
 
-std::string describeExit(int status) {
-    if (WIFEXITED(status)) {
-        const int code = WEXITSTATUS(status);
-        return code == 255 ? "ssh error (exit status 255)" : "exit status " + std::to_string(code);
-    }
-    if (WIFSIGNALED(status)) return "killed by signal " + std::to_string(WTERMSIG(status));
-    return "status " + std::to_string(status);
-}
 
 }  // namespace
 
@@ -232,7 +214,14 @@ std::vector<std::string> buildConnectCommand(const std::string& host, const VarM
     const std::string script = bootstrapScript(interpreters, become);
 
     const std::string connection = lookup(vars, {"ansible_connection"});
-    if (connection == "local") return {"/bin/sh", "-c", script};
+    if (connection == "local") {
+#ifdef _WIN32
+        // The agent needs a Unix host (ptys, sudo/su); this machine isn't one.
+        return fail("ansible_connection=local is not supported on Windows");
+#else
+        return {"/bin/sh", "-c", script};
+#endif
+    }
     if (!connection.empty() && connection != "ssh" && connection != "smart" &&
         connection != "paramiko")
         return fail("unsupported ansible_connection '" + connection + "'");
@@ -276,72 +265,20 @@ Connection::~Connection() {
 }
 
 void Connection::start() {
-    static std::once_flag sigpipeOnce;
-    std::call_once(sigpipeOnce, [] { std::signal(SIGPIPE, SIG_IGN); });
-
     if (argv_.empty()) {
         setState(ConnectionState::Failed, "no command to run");
         return;
     }
-
-    int in[2], out[2], err[2];
-    if (pipe2(in, O_CLOEXEC) != 0) {
-        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
+    ChildProcess::Options options;
+    options.argv = argv_;
+    options.env = extraEnv_;
+    auto child = std::make_unique<ChildProcess>();
+    std::string error;
+    if (!child->start(options, &error)) {
+        setState(ConnectionState::Failed, error);
         return;
     }
-    if (pipe2(out, O_CLOEXEC) != 0) {
-        close(in[0]), close(in[1]);
-        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
-        return;
-    }
-    if (pipe2(err, O_CLOEXEC) != 0) {
-        close(in[0]), close(in[1]), close(out[0]), close(out[1]);
-        setState(ConnectionState::Failed, std::string("pipe: ") + std::strerror(errno));
-        return;
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO);
-
-    std::vector<char*> args;
-    for (auto& a : argv_) args.push_back(a.data());
-    args.push_back(nullptr);
-
-    // Our environment, with extraEnv_ added or replacing entries.
-    std::vector<std::string> envStrings;
-    for (char** e = environ; *e; ++e) {
-        const std::string entry = *e;
-        if (!extraEnv_.count(entry.substr(0, entry.find('=')))) envStrings.push_back(entry);
-    }
-    for (const auto& [k, v] : extraEnv_) envStrings.push_back(k + "=" + v);
-    std::vector<char*> envp;
-    for (auto& e : envStrings) envp.push_back(e.data());
-    envp.push_back(nullptr);
-
-    pid_t pid = -1;
-    const int rc = posix_spawnp(&pid, args[0], &actions, nullptr, args.data(), envp.data());
-    posix_spawn_file_actions_destroy(&actions);
-    close(in[0]), close(out[1]), close(err[1]);
-
-    if (rc != 0) {
-        close(in[1]), close(out[0]), close(err[0]);
-        setState(ConnectionState::Failed, "cannot run " + argv_[0] + ": " + std::strerror(rc));
-        return;
-    }
-
-    {
-        std::lock_guard lock(mutex_);
-        pid_ = pid;
-    }
-    {
-        std::lock_guard lock(writeMutex_);
-        stdinFd_ = in[1];
-    }
-    stdoutFd_ = out[0];
-    stderrFd_ = err[0];
+    child_ = std::move(child);
     setState(ConnectionState::Connecting);
 
     // ssh buffers this until the remote loader reads it. Through sudo/su it has
@@ -352,11 +289,7 @@ void Connection::start() {
 }
 
 void Connection::disconnect() {
-    {
-        std::lock_guard lock(writeMutex_);
-        if (stdinFd_ >= 0) close(stdinFd_);
-        stdinFd_ = -1;
-    }
+    if (child_) child_->closeStdin();
     std::lock_guard lock(mutex_);
     if (!disconnectRequested_) {
         disconnectRequested_ = true;
@@ -382,7 +315,7 @@ void Connection::sendAgent() {
 
 void Connection::terminateProcess() {
     std::lock_guard lock(mutex_);
-    if (pid_ > 0) kill(pid_, SIGTERM);
+    if (child_ && !exited_) child_->terminate();
 }
 
 bool Connection::notifyAgent(const json& msg) {
@@ -521,18 +454,8 @@ bool Connection::keepalive() {
 }
 
 bool Connection::writeAll(const std::string& data) {
-    std::lock_guard lock(writeMutex_);
-    if (stdinFd_ < 0) return false;
-    std::size_t off = 0;
-    while (off < data.size()) {
-        const ssize_t n = write(stdinFd_, data.data() + off, data.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;  // EPIPE: the remote side is gone; the reader thread reports it
-        }
-        off += static_cast<std::size_t>(n);
-    }
-    return true;
+    // false once the remote side is gone; the reader thread reports that
+    return child_ && child_->write(data);
 }
 
 void Connection::setState(ConnectionState state, std::string detail) {
@@ -617,7 +540,7 @@ void Connection::handleStdoutLine(const std::string& line) {
 void Connection::run() {
     std::string outBuf, errBuf;
     std::deque<std::string> recentErrors;
-    bool outOpen = true, errOpen = true, termSent = false, sawHello = false;
+    bool termSent = false, sawHello = false;
     bool elevate, agentSent, passwordSent = false;
     {
         std::lock_guard lock(mutex_);
@@ -625,7 +548,6 @@ void Connection::run() {
     }
     agentSent = !elevate;
     const auto started = Clock::now();
-    char buf[65536];
 
     auto drainLines = [](std::string& buffer, const auto& onLine) {
         std::size_t pos;
@@ -658,26 +580,13 @@ void Connection::run() {
         log(line);
     };
 
-    while (outOpen || errOpen) {
-        pollfd fds[2];
-        int fdCount = 0, outIdx = -1, errIdx = -1;
-        if (outOpen) outIdx = fdCount, fds[fdCount++] = {stdoutFd_, POLLIN, 0};
-        if (errOpen) errIdx = fdCount, fds[fdCount++] = {stderrFd_, POLLIN, 0};
-
-        const int r = poll(fds, static_cast<nfds_t>(fdCount), 250);
-        if (r < 0 && errno != EINTR) break;
-
-        for (int i = 0; r > 0 && i < fdCount; ++i) {
-            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-            const ssize_t n = read(fds[i].fd, buf, sizeof buf);
-            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            if (i == outIdx) {
-                if (n <= 0) outOpen = false;
-                else outBuf.append(buf, static_cast<std::size_t>(n)), drainLines(outBuf, onOut);
-            } else if (i == errIdx) {
-                if (n <= 0) errOpen = false;
-                else errBuf.append(buf, static_cast<std::size_t>(n)), drainLines(errBuf, onErr);
-            }
+    while (child_->outputOpen()) {
+        for (auto& o : child_->read(std::chrono::milliseconds(250))) {
+            if (o.data.empty()) continue;  // that stream ended
+            if (o.stream == ChildProcess::Stream::Out)
+                outBuf += o.data, drainLines(outBuf, onOut);
+            else
+                errBuf += o.data, drainLines(errBuf, onErr);
         }
 
         // sudo prompts on stderr, su (OpenPAM without a terminal) on stdout; either
@@ -723,29 +632,16 @@ void Connection::run() {
     }
     if (!outBuf.empty()) onOut(outBuf);
     if (!errBuf.empty()) onErr(errBuf);
-    close(stdoutFd_);
-    close(stderrFd_);
     wipePassword();
 
-    pid_t pid;
-    {
-        std::lock_guard lock(mutex_);
-        pid = pid_;
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    {
-        std::lock_guard lock(writeMutex_);
-        if (stdinFd_ >= 0) close(stdinFd_);
-        stdinFd_ = -1;
-    }
+    const int status = child_->wait();
+    child_->closeStdin();
 
     std::string reason;
     bool requested;
     {
         std::lock_guard lock(mutex_);
-        pid_ = -1;
+        exited_ = true;
         reason = failReason_;
         requested = disconnectRequested_;
     }
@@ -758,11 +654,11 @@ void Connection::run() {
     }
     if (reason.empty()) {
         if (sawHello)
-            reason = "connection lost (" + describeExit(status) + ")";
+            reason = "connection lost (" + ChildProcess::describeExit(status) + ")";
         else if (!recentErrors.empty())
             reason = recentErrors.back();
         else
-            reason = describeExit(status);
+            reason = ChildProcess::describeExit(status);
     }
     setState(ConnectionState::Failed, reason);
 }

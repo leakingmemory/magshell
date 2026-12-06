@@ -5,15 +5,16 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
-#include <sys/types.h>
 #include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "ChildProcess.h"
 #include "Inventory.h"
 
 namespace magshell {
@@ -114,7 +115,7 @@ private:
     std::int64_t nextId_ = 1;
     std::map<std::int64_t, PtyHandlers> sessions_;
     std::int64_t nextSession_ = 1;
-    pid_t pid_ = -1;
+    bool exited_ = false;  // the transport has been waited for; don't signal it any more
     bool disconnectRequested_ = false;
     std::chrono::steady_clock::time_point disconnectAt_;
     std::chrono::milliseconds pingInterval_{15000};
@@ -126,10 +127,7 @@ private:
     bool elevate_ = false;
     std::string password_;
 
-    std::mutex writeMutex_;
-    int stdinFd_ = -1;
-    int stdoutFd_ = -1;
-    int stderrFd_ = -1;
+    std::unique_ptr<ChildProcess> child_;  // the transport (normally ssh); set in start()
     std::thread reader_;
     std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
 };

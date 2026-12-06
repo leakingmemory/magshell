@@ -1,5 +1,7 @@
 #include "Inventory.h"
 
+#include "ChildProcess.h"  // homeDirectory
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -81,7 +83,7 @@ std::vector<std::string> splitArgs(const std::string& line) {
 
 std::string expandUser(const std::string& p) {
     if (!p.empty() && p[0] == '~') {
-        if (const char* home = std::getenv("HOME")) return std::string(home) + p.substr(1);
+        if (const std::string home = homeDirectory(); !home.empty()) return home + p.substr(1);
     }
     return p;
 }

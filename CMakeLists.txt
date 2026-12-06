@@ -30,7 +30,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp)
+add_library(magshell_core STATIC src/ChildProcess.cpp src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -48,11 +48,23 @@ find_package(wxWidgets 3.2 REQUIRED COMPONENTS aui core base)
 include(${wxWidgets_USE_FILE})
 
 # Terminal emulation (screen state, escape sequences, keyboard encoding).
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
+if(WIN32)
+    # MSYS2's pkg-config reports MSYS-style paths (/ucrt64/include) that CMake
+    # can't use; the headers and library are on the compiler's paths anyway.
+    find_path(VTERM_INCLUDE_DIR vterm.h REQUIRED)
+    find_library(VTERM_LIBRARY vterm REQUIRED)
+    add_library(magshell_vterm INTERFACE)
+    target_include_directories(magshell_vterm INTERFACE ${VTERM_INCLUDE_DIR})
+    target_link_libraries(magshell_vterm INTERFACE ${VTERM_LIBRARY})
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(VTERM REQUIRED IMPORTED_TARGET vterm>=0.3)
+    add_library(magshell_vterm INTERFACE)
+    target_link_libraries(magshell_vterm INTERFACE PkgConfig::VTERM)
+endif()
 
-add_executable(magshell src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp)
-target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} PkgConfig::VTERM)
+add_executable(magshell WIN32 src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp)
+target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} magshell_vterm)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(magshell magshell-keys)
 target_compile_options(magshell PRIVATE -Wall -Wextra)
@@ -79,7 +91,8 @@ install(CODE [[
 ]])
 
 include(CTest)
-if(BUILD_TESTING)
+# The tests drive Unix tools (/bin/sh, fake sudo/su, Unix sockets).
+if(BUILD_TESTING AND NOT WIN32)
     add_executable(inventory_test tests/inventory_test.cpp)
     target_link_libraries(inventory_test PRIVATE magshell_core)
     add_test(NAME inventory_test COMMAND inventory_test)
