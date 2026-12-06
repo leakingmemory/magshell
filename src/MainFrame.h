@@ -16,6 +16,7 @@
 #include "Inventory.h"
 #include "InventoryEditor.h"
 #include "KeysDialog.h"
+#include "SshAgent.h"
 #include "SshAuditDialog.h"
 
 class wxTextCtrl;
@@ -33,7 +34,8 @@ class TerminalView;
 
 class MainFrame : public wxFrame {
 public:
-    explicit MainFrame(std::filesystem::path inventoryPath);
+    // `agent` decides which ssh-agent connections use; stopped with the frame.
+    MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentSession> agent);
     ~MainFrame() override;
 
     void appendLog(const std::string& host, const wxString& text);
@@ -104,6 +106,10 @@ private:
     // ssh-add, with magshell itself as the passphrase prompt; logs the outcome.
     void runSshAdd(const std::vector<std::string>& args, const wxString& what);
     void onSshAddEnded(wxProcessEvent& event);
+    void openAgentKeysDialog();
+    void onStartPrivateAgent(wxCommandEvent&);
+    void onReturnToSessionAgent(wxCommandEvent&);
+    std::unique_ptr<AgentSession> agent_;
     struct SshAddRun {
         wxProcess* process = nullptr;
         wxString what;

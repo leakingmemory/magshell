@@ -59,6 +59,8 @@ enum {
     ID_SaveInventory,
     ID_AgentAddKeys,
     ID_AgentList,
+    ID_AgentPrivate,
+    ID_AgentSession,
 };
 
 // The application icon at the sizes window managers ask for.
@@ -134,8 +136,9 @@ wxString describeInfo(const json& info) {
 
 }  // namespace
 
-MainFrame::MainFrame(std::filesystem::path inventoryPath)
+MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentSession> agent)
     : wxFrame(nullptr, wxID_ANY, "magshell", wxDefaultPosition, wxSize(1280, 800)),
+      agent_(agent ? std::move(agent) : std::make_unique<AgentSession>()),
       inventoryPath_(std::move(inventoryPath)) {
     SetIcons(appIcons());
     auto* fileMenu = new wxMenu;
@@ -175,6 +178,10 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
     keysMenu->Append(ID_AgentAddKeys, "Add Keys to A&gent...",
                      "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
     keysMenu->Append(ID_AgentList, "List Keys in Agen&t", "Show the keys ssh-agent holds in the log");
+    keysMenu->Append(ID_AgentPrivate, "Start a &Private Agent...",
+                     "Use a new, empty ssh-agent of magshell's own instead of the session's");
+    keysMenu->Append(ID_AgentSession, "Return to the Session's Agent",
+                     "Stop magshell's private agent and use the session's agent again");
     keysMenu->AppendSeparator();
     keysMenu->Append(ID_AuditSsh, "Check SSH &Algorithms...",
                      "Check that the selected connected hosts use a post-quantum key exchange and "
@@ -231,18 +238,13 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath)
 
     Bind(wxEVT_MENU, &MainFrame::onOpen, this, wxID_OPEN);
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-        const std::string sshDir = (wxGetHomeDir() + "/.ssh").utf8_string();
-        const char* sock = std::getenv("SSH_AUTH_SOCK");
-        std::string agentError;
-        auto agentKeys = listAgentIdentities(sock ? sock : "", &agentError);
-        AgentKeysDialog dlg(this, sshDir, scanPrivateKeys(sshDir), std::move(agentKeys), agentError);
-        if (dlg.ShowModal() != wxID_OK) return;
-        const auto paths = dlg.selectedPaths();
-        if (paths.empty()) return;
-        runSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
-                                           : wxString::Format("%zu keys", paths.size()));
-    }, ID_AgentAddKeys);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAgentKeysDialog(); }, ID_AgentAddKeys);
+    Bind(wxEVT_MENU, &MainFrame::onStartPrivateAgent, this, ID_AgentPrivate);
+    Bind(wxEVT_MENU, &MainFrame::onReturnToSessionAgent, this, ID_AgentSession);
+    Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && !agent_->usingPrivate()); },
+         ID_AgentPrivate);
+    Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& e) { e.Enable(agent_->hasSessionAgent() && agent_->usingPrivate()); },
+         ID_AgentSession);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-l"}, "list"); }, ID_AgentList);
     Bind(wxEVT_END_PROCESS, &MainFrame::onSshAddEnded, this);
     Bind(wxEVT_MENU, &MainFrame::onAddGroup, this, ID_AddGroup);
@@ -531,6 +533,7 @@ void MainFrame::updateStatusText() {
     const wxString dot = wxString::FromUTF8("  ·  ");
     if (connected) text += dot + wxString::Format("%zu connected", connected);
     if (failed) text += dot + wxString::Format("%zu failed", failed);
+    if (agent_) text += dot + (agent_->usingPrivate() ? "private agent" : agent_->hasSessionAgent() ? "session agent" : "no agent");
     SetStatusText(text);
 }
 
@@ -1085,6 +1088,58 @@ void MainFrame::runSshAdd(const std::vector<std::string>& args, const wxString& 
     process->CloseOutput();  // no stdin: ssh-add must use the askpass
     sshAdds_[pid] = {process, what, list};
     if (!list) appendLog("ssh-agent", "adding " + what + "...");
+}
+
+void MainFrame::openAgentKeysDialog() {
+    const std::string sshDir = (wxGetHomeDir() + "/.ssh").utf8_string();
+    std::string agentError;
+    auto agentKeys = listAgentIdentities(agent_->socketPath(), &agentError);
+    AgentKeysDialog dlg(this, sshDir, scanPrivateKeys(sshDir), std::move(agentKeys), agentError);
+    if (dlg.ShowModal() != wxID_OK) return;
+    const auto paths = dlg.selectedPaths();
+    if (paths.empty()) return;
+    runSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
+                                       : wxString::Format("%zu keys", paths.size()));
+}
+
+void MainFrame::onStartPrivateAgent(wxCommandEvent&) {
+    if (wxMessageBox("magshell will start its own ssh-agent and use it for new connections until it exits or "
+                     "you return to the session's agent.\n\n"
+                     "The new agent starts empty: keys in the session's agent aren't copied. Hosts that are "
+                     "already connected stay connected.",
+                     "Start a Private Agent", wxOK | wxCANCEL | wxICON_INFORMATION, this) != wxOK)
+        return;
+    std::string error;
+    if (!agent_->startPrivate(&error)) {
+        appendLog("ssh-agent", "could not start a private agent: " + wxString::FromUTF8(error));
+        wxMessageBox("Could not start a private agent:\n\n" + wxString::FromUTF8(error), "Start a Private Agent",
+                     wxOK | wxICON_ERROR, this);
+        return;
+    }
+    appendLog("ssh-agent", "switched to a private agent; new connections use it");
+    updateStatusText();
+    openAgentKeysDialog();
+}
+
+void MainFrame::onReturnToSessionAgent(wxCommandEvent&) {
+    const AgentStatus st = probeAgent(agent_->socketPath());
+    if (st.reachable && st.keys > 0 &&
+        wxMessageBox(wxString::Format("The private agent holds %d %s, which will be forgotten. Return to the "
+                                      "session's agent?",
+                                      st.keys, st.keys == 1 ? "key" : "keys"),
+                     "Return to the Session's Agent", wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES)
+        return;
+    std::string error;
+    if (!agent_->returnToSession(&error)) {
+        appendLog("ssh-agent", "could not return to the session's agent: " + wxString::FromUTF8(error));
+        return;
+    }
+    const AgentStatus back = probeAgent(agent_->socketPath());
+    appendLog("ssh-agent", back.reachable ? wxString::Format("back to the session's agent (%d %s)", back.keys,
+                                                             back.keys == 1 ? "key" : "keys")
+                                          : "back to the session's agent, which isn't answering: " +
+                                                wxString::FromUTF8(back.error));
+    updateStatusText();
 }
 
 void MainFrame::onSshAddEnded(wxProcessEvent& event) {

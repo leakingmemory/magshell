@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <string>
 #include <sys/types.h>
@@ -77,6 +78,38 @@ private:
     pid_t pid_ = -1;
     std::string dir_;
     std::string socket_;
+};
+
+// Which agent magshell's ssh connections use, through SSH_AUTH_SOCK and
+// SSH_AGENT_PID in our environment: the one the session had when we
+// started, or a private one of our own.
+class AgentSession {
+public:
+    // `program` runs as the private agent (normally "ssh-agent").
+    explicit AgentSession(std::string program = "ssh-agent");
+
+    // At startup: keep the session's agent if it answers, otherwise start a
+    // private one. Returns what happened, for the log.
+    std::string ensure();
+    // Switches to a new, empty private agent. False (with `error`) if it
+    // couldn't start; the current agent stays in use then.
+    bool startPrivate(std::string* error);
+    // Stops the private agent and goes back to the session's. False (with
+    // `error`) if there is no session agent to go back to.
+    bool returnToSession(std::string* error);
+
+    bool usingPrivate() const { return own_ && own_->running(); }
+    // Whether the session had an agent we could go back to.
+    bool hasSessionAgent() const { return !sessionSock_.empty(); }
+    std::string socketPath() const;  // of the agent in use
+
+private:
+    void useOwn();
+
+    std::string program_;
+    std::string sessionSock_;  // SSH_AUTH_SOCK of a session agent that answered at startup
+    std::optional<std::string> sessionPid_;  // its SSH_AGENT_PID, if set
+    std::unique_ptr<SshAgentProcess> own_;
 };
 
 // Where our agent's socket directory goes: $XDG_RUNTIME_DIR, else $TMPDIR, else /tmp.

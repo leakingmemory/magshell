@@ -347,3 +347,54 @@ void SshAgentProcess::stop() {
 }
 
 }  // namespace magshell
+
+namespace magshell {
+
+AgentSession::AgentSession(std::string program) : program_(std::move(program)) {}
+
+std::string AgentSession::socketPath() const {
+    const char* sock = std::getenv("SSH_AUTH_SOCK");
+    return sock ? sock : "";
+}
+
+void AgentSession::useOwn() {
+    setenv("SSH_AUTH_SOCK", own_->socketPath().c_str(), 1);
+    setenv("SSH_AGENT_PID", std::to_string(own_->pid()).c_str(), 1);
+}
+
+std::string AgentSession::ensure() {
+    const std::string sock = socketPath();
+    const AgentStatus st = probeAgent(sock);
+    if (st.reachable) {
+        sessionSock_ = sock;
+        if (const char* pid = std::getenv("SSH_AGENT_PID")) sessionPid_ = pid;
+        return "using the session's agent (" + std::to_string(st.keys) + (st.keys == 1 ? " key)" : " keys)");
+    }
+    std::string error;
+    if (!startPrivate(&error))
+        return "no agent is running (" + st.error + ") and starting one failed: " + error;
+    return "no agent was running (" + st.error + ")\n" +
+           "started one for as long as magshell runs; add keys with Keys > Add Keys to Agent";
+}
+
+bool AgentSession::startPrivate(std::string* error) {
+    auto agent = std::make_unique<SshAgentProcess>();
+    if (!agent->start(program_, agentBaseDir(), error)) return false;
+    own_ = std::move(agent);  // replaces (and stops) an earlier private agent
+    useOwn();
+    return true;
+}
+
+bool AgentSession::returnToSession(std::string* error) {
+    if (sessionSock_.empty()) {
+        if (error) *error = "there was no agent when magshell started";
+        return false;
+    }
+    setenv("SSH_AUTH_SOCK", sessionSock_.c_str(), 1);
+    if (sessionPid_) setenv("SSH_AGENT_PID", sessionPid_->c_str(), 1);
+    else unsetenv("SSH_AGENT_PID");
+    own_.reset();
+    return true;
+}
+
+}  // namespace magshell

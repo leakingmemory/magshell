@@ -215,6 +215,60 @@ int main(int, char** argv0) {
 #endif
     }
 
+    // Switching between the session's agent and a private one
+    {
+        unsetenv("FAKE_AGENT_KEYS");
+        SshAgentProcess session;  // stands in for the desktop's agent
+        setenv("FAKE_AGENT_KEYS", "2", 1);
+        CHECK(session.start(fake, base.string(), nullptr));
+        unsetenv("FAKE_AGENT_KEYS");
+        setenv("TMPDIR", base.c_str(), 1);
+        unsetenv("XDG_RUNTIME_DIR");
+        setenv("SSH_AUTH_SOCK", session.socketPath().c_str(), 1);
+        setenv("SSH_AGENT_PID", "4242", 1);
+
+        AgentSession s(fake);
+        CHECK(s.ensure().find("session's agent (2 keys)") != std::string::npos);
+        CHECK(!s.usingPrivate() && s.hasSessionAgent());
+        CHECK(s.socketPath() == session.socketPath());
+
+        std::string error;
+        CHECK(s.startPrivate(&error));
+        CHECK(s.usingPrivate());
+        const std::string priv = s.socketPath();
+        CHECK(priv != session.socketPath() && std::string(std::getenv("SSH_AGENT_PID")) != "4242");
+        CHECK(probeAgent(priv).reachable && probeAgent(priv).keys == 0);  // a new, empty agent
+
+        CHECK(s.returnToSession(&error));
+        CHECK(!s.usingPrivate());
+        CHECK(s.socketPath() == session.socketPath());
+        CHECK(std::string(std::getenv("SSH_AGENT_PID")) == "4242");
+        CHECK(!fs::exists(priv));  // the private agent is gone
+
+        // Without SSH_AGENT_PID in the session, returning unsets ours
+        unsetenv("SSH_AGENT_PID");
+        AgentSession t(fake);
+        t.ensure();
+        CHECK(t.startPrivate(&error) && std::getenv("SSH_AGENT_PID"));
+        CHECK(t.returnToSession(&error) && !std::getenv("SSH_AGENT_PID"));
+
+        // No session agent: ensure starts a private one, and there's nothing to return to
+        unsetenv("SSH_AUTH_SOCK");
+        AgentSession u(fake);
+        CHECK(u.ensure().find("started one") != std::string::npos);
+        CHECK(u.usingPrivate() && !u.hasSessionAgent());
+        CHECK(!u.returnToSession(&error) && !error.empty());
+        CHECK(u.usingPrivate() && probeAgent(u.socketPath()).reachable);
+
+        // A failing private agent leaves the current one in use
+        setenv("SSH_AUTH_SOCK", session.socketPath().c_str(), 1);
+        AgentSession v("/bin/false");
+        v.ensure();
+        CHECK(!v.startPrivate(&error) && !v.usingPrivate());
+        CHECK(v.socketPath() == session.socketPath());
+        unsetenv("SSH_AUTH_SOCK");
+    }
+
     fs::remove_all(base);
     if (failures == 0) std::cout << "all tests passed\n";
     return failures == 0 ? 0 : 1;

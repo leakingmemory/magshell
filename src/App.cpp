@@ -23,19 +23,17 @@ public:
             return true;
         }
         if (!wxApp::OnInit()) return false;
-        const wxString agentNote = ensureAgent();
-        auto* frame = new MainFrame(inventoryPath_);
+        // $MAGSHELL_SSH_AGENT overrides the agent program (for testing).
+        const char* program = std::getenv("MAGSHELL_SSH_AGENT");
+        auto agent = std::make_unique<AgentSession>(program && *program ? program : "ssh-agent");
+        const std::string agentNote = agent->ensure();
+        auto* frame = new MainFrame(inventoryPath_, std::move(agent));
         frame->Show();
-        frame->appendLog("ssh-agent", agentNote);
+        frame->appendLog("ssh-agent", wxString::FromUTF8(agentNote));
         return true;
     }
 
     int OnRun() override { return askpass_ ? askpassResult_ : wxApp::OnRun(); }
-
-    int OnExit() override {
-        agent_.reset();  // stops our agent, if we started one
-        return wxApp::OnExit();
-    }
 
     void OnInitCmdLine(wxCmdLineParser& parser) override {
         wxApp::OnInitCmdLine(parser);
@@ -51,28 +49,6 @@ public:
     }
 
 private:
-    // Uses the session's agent if it answers; otherwise starts one for as
-    // long as magshell runs, so ssh (and ssh-add) find it through the
-    // environment. $MAGSHELL_SSH_AGENT overrides the program (for testing).
-    wxString ensureAgent() {
-        const char* sock = std::getenv("SSH_AUTH_SOCK");
-        const AgentStatus st = probeAgent(sock ? sock : "");
-        if (st.reachable)
-            return wxString::Format("using the session's agent (%d %s)", st.keys, st.keys == 1 ? "key" : "keys");
-
-        const char* program = std::getenv("MAGSHELL_SSH_AGENT");
-        auto agent = std::make_unique<SshAgentProcess>();
-        std::string error;
-        if (!agent->start(program && *program ? program : "ssh-agent", agentBaseDir(), &error))
-            return "no agent is running (" + wxString::FromUTF8(st.error) + ") and starting one failed: " +
-                   wxString::FromUTF8(error);
-        setenv("SSH_AUTH_SOCK", agent->socketPath().c_str(), 1);
-        setenv("SSH_AGENT_PID", std::to_string(agent->pid()).c_str(), 1);
-        agent_ = std::move(agent);
-        return "no agent was running (" + wxString::FromUTF8(st.error) + ")\n" +
-               "started one for as long as magshell runs; add keys with Keys > Add Keys to Agent";
-    }
-
     // SSH_ASKPASS protocol: the prompt is argv[1]; print the answer and exit 0,
     // or exit 1 if cancelled. SSH_ASKPASS_PROMPT=confirm asks yes/no instead.
     int askpass() {
@@ -95,7 +71,6 @@ private:
     }
 
     std::filesystem::path inventoryPath_;
-    std::unique_ptr<SshAgentProcess> agent_;
     bool askpass_ = false;
     int askpassResult_ = 1;
 };
