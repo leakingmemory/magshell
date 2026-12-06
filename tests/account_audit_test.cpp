@@ -139,8 +139,17 @@ int main() {
         CHECK(hasNote(assessAccount(h, account("old", 1003, "set", "sha1")), AccountSeverity::Warn, "dated"));
         CHECK(assessAccount(h, account("new", 1003, "set", "yescrypt")).worst == AccountSeverity::Ok);
         CHECK(assessAccount(h, account("bcrypt", 1003, "set", "bcrypt")).worst == AccountSeverity::Ok);
-        const auto r = assessAccount(h, account("toor", 0, "disabled"));
-        CHECK(hasNote(r, AccountSeverity::Fail, "second superuser") && !r.systemAccount);
+        // FreeBSD's toor: disabled, it's only worth knowing about.
+        auto r = assessAccount(h, account("toor", 0, "disabled"));
+        CHECK(!r.systemAccount && !r.canLogIn && r.worst == AccountSeverity::Info);
+        CHECK(hasNote(r, AccountSeverity::Info, "uid 0, but disabled"));
+        // ... with a password set, or keys it can use, it's a second way in as root.
+        r = assessAccount(h, account("toor", 0, "set", "sha512"));
+        CHECK(hasNote(r, AccountSeverity::Fail, "second superuser account, and it can be used"));
+        LoginAccount keyed = account("toor", 0, "disabled");
+        keyed.keys = 1;
+        r = assessAccount(h, keyed);
+        CHECK(r.sshKey && hasNote(r, AccountSeverity::Fail, "can be used"));
     }
 
     // Service accounts: keys, but a shell that refuses logins.

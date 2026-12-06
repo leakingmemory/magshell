@@ -190,7 +190,13 @@ AccountAssessment assessAccount(const HostAccounts& host, const LoginAccount& a)
     if (a.password == "set" &&
         (a.scheme == "des" || a.scheme == "bsdi-des" || a.scheme == "md5" || a.scheme == "sun-md5" || a.scheme == "nthash"))
         note(AccountSeverity::Fail, "weak password hash (" + a.scheme + "): crackable offline");
-    if (root && a.user != "root") note(AccountSeverity::Fail, "uid 0: a second superuser account");
+    // A second uid 0 (FreeBSD ships toor) matters once it can be used.
+    if (root && a.user != "root") {
+        if (r.canLogIn || r.sshKey || a.password == "set" || a.password == "empty")
+            note(AccountSeverity::Fail, "uid 0: a second superuser account, and it can be used");
+        else
+            note(AccountSeverity::Info, "uid 0, but disabled (FreeBSD ships toor so)");
+    }
     if (root && r.sshPassword) note(AccountSeverity::Warn, "root can log in over ssh with a password");
     if (a.password == "set" && a.scheme == "sha1") note(AccountSeverity::Warn, "dated password hash (sha1)");
     if (r.expired) note(AccountSeverity::Info, "account expired " + day(*a.expires));

@@ -97,6 +97,10 @@ try:
     check(res["sshd"] == {"passwordauthentication": ["no"], "permitrootlogin": ["prohibit-password"],
                           "allowgroups": ["wheel git"]}, "sshd subset %r" % res["sshd"])
     check("hash" not in repr(res) and "$6$" not in repr(res) and "$1$" not in repr(res), "no hashes passed on")
+    # An empty shell field means /bin/sh (FreeBSD's toor has one).
+    users.append(Pw("toor2", "x", 0, 0, "", os.path.join(base, "toor2"), ""))
+    by = {a["user"]: a for a in agent["op_accounts_audit"]({})["accounts"]}
+    check(by["toor2"]["shell"] == "/bin/sh" and by["toor2"]["shell_ok"], "empty shell %r" % by["toor2"])
     # Without /etc/shells, only recognisable shells count.
     agent["_login_shells"] = lambda: None
     users.append(Pw("sync", "x", 5, 0, "", "/sbin", "/bin/sync"))

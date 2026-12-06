@@ -822,11 +822,13 @@ def op_accounts_audit(req):
         seen.add(pw.pw_name)
         sh = shadow.get(pw.pw_name, {})
         state, scheme, lock = _password_state(sh.get("password", pw.pw_passwd if pw.pw_passwd not in ("x", "*") else None))
-        base = os.path.basename(pw.pw_shell or "")
+        # An empty shell field means /bin/sh (login, sshd and su all treat it so).
+        shell = pw.pw_shell or "/bin/sh"
+        base = os.path.basename(shell)
         if shells is None:  # no /etc/shells: only what is recognisably a shell
             shell_ok = base.endswith("sh") or base in ("fish", "nu", "xonsh", "elvish")
         else:
-            shell_ok = pw.pw_shell in shells
+            shell_ok = shell in shells or not pw.pw_shell
         shell_ok = shell_ok and base not in ("nologin", "false", "true")
         keys = 0
         for pattern in patterns:
@@ -843,7 +845,7 @@ def op_accounts_audit(req):
         if pw.pw_gid in gid_names:
             groups.add(gid_names[pw.pw_gid])
         accounts.append({"user": pw.pw_name, "uid": pw.pw_uid, "gid": pw.pw_gid, "gecos": pw.pw_gecos,
-                         "home": pw.pw_dir, "shell": pw.pw_shell, "shell_ok": shell_ok,
+                         "home": pw.pw_dir, "shell": shell, "shell_ok": shell_ok,
                          "password": state, "scheme": scheme, "lock": lock,
                          "changed": sh.get("changed"), "max_days": sh.get("max_days"),
                          "password_expires": sh.get("password_expires"), "expires": sh.get("expires"),
