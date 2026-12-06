@@ -24,6 +24,9 @@ endif()
 set(AGENT_PY ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${AGENT_PY})
 file(READ ${AGENT_PY} MAGSHELL_AGENT_SOURCE)
+set(TTY_GLUE_PY ${CMAKE_CURRENT_SOURCE_DIR}/agent/tty_glue.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TTY_GLUE_PY})
+file(READ ${TTY_GLUE_PY} MAGSHELL_TTY_GLUE_SOURCE)
 configure_file(src/AgentSource.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AgentSource.h @ONLY)
 
 # Embed the application icon; wxWidgets renders it at each size needed.

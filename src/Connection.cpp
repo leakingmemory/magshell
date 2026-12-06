@@ -4,6 +4,7 @@
 #include "Connection.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 
@@ -21,18 +22,29 @@ constexpr const char* kNoPythonMarker = "MAGSHELL-NOPYTHON";
 // "magshell" as a number, because the loader can't contain quotes.
 #define MAGSHELL_READY "7881694568245455980"
 constexpr const char* kReadyMarker = MAGSHELL_READY;
-constexpr auto kHelloTimeout = std::chrono::seconds(150);  // must exceed ssh ConnectTimeout
 constexpr auto kDisconnectGrace = std::chrono::seconds(3);
 
 // Stage 1: reads "<length>\n<agent source>" from stdin and runs it.
 // Must not contain quotes, '$', '`', '\' or '!' (it is embedded in the bootstrap script).
 constexpr const char* kStage1 =
     "import sys;n=int(sys.stdin.buffer.readline());exec(sys.stdin.buffer.read(n))";
-// The same, announcing itself first: through sudo/su the agent may only be sent
+// The same, announcing itself first: through sudo the agent may only be sent
 // once the password prompt (if any) has been answered.
 constexpr const char* kStage1Elevated =
     "import sys;print(" MAGSHELL_READY ",flush=True);"
     "n=int(sys.stdin.buffer.readline());exec(sys.stdin.buffer.read(n))";
+// su needs a terminal (FreeBSD's reads the password until end of input
+// without one, and closes inherited descriptors), so it is run differently:
+// the bootstrap prints this and the user, then starts an ordinary agent; that
+// agent runs su in a pty, and the second agent's streams are tunnelled
+// through the pty in base64 frames (see agent/tty_glue.py).
+constexpr const char* kBecomeSuMarker = "MAGSHELL-BECOME-SU";
+// What su runs in the pty, as the target user: raw mode (no line editing,
+// echo or signals), the ready marker, then one base64 line holding the glue,
+// which takes over. No quotes: it passes through the target user's shell.
+constexpr const char* kTtyStage2 =
+    "import sys,tty,base64;tty.setraw(0);print(" MAGSHELL_READY ",flush=True);"
+    "exec(base64.b64decode(sys.stdin.buffer.raw.readline()))";
 
 // User names and become methods end up in the shell script unquoted.
 bool isSafeWord(const std::string& s) {
@@ -140,6 +152,23 @@ std::string trimmedPrompt(const std::string& pending) {
     return start == std::string::npos ? std::string() : p.substr(start);
 }
 
+// Unterminated output for a message: control characters escaped, at most the last 160 characters.
+std::string showPending(const std::string& pending) {
+    std::string t = pending.size() > 160 ? "..." + pending.substr(pending.size() - 160) : pending;
+    std::string out;
+    for (const char c : t) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", u);
+            out += buf;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 const char* toString(ConnectionState state) {
@@ -181,13 +210,14 @@ std::string bootstrapScript(const std::vector<std::string>& interpreters,
         s += "p=$(command -v \"$p\"); m=" + (become.method.empty() ? "auto" : become.method) +
              "; if [ $m = auto ]; then if [ \"$(uname -s)\" = FreeBSD ]; then m=su; else m=sudo; "
              "fi; fi; ";
-        // su passes the command to the target user's shell (csh or sh on FreeBSD),
-        // which must parse it: double quotes only, nothing else special inside.
-        s += "if [ $m = su ]; then exec su " + become.user + " -c \"$p -I -c \\\"";
-        s += kStage1Elevated;
-        // sudo (and su -l) drop SSH_CONNECTION, which the agent needs to find
-        // the sshd it came in through, so it also goes in as arguments.
-        s += "\\\" $SSH_CONNECTION\"; fi; ";
+        // su: an ordinary agent first, which then runs su in a pty (see kBecomeSuMarker).
+        s += "if [ $m = su ]; then echo ";
+        s += std::string(kBecomeSuMarker) + " " + become.user;
+        s += "; exec \"$p\" -I -c \"";
+        s += kStage1;
+        s += "\"; fi; ";
+        // sudo drops SSH_CONNECTION, which the agent needs to find the sshd it
+        // came in through, so it also goes in as arguments.
         // -S: password from stdin (no terminal here). No -p: it can replace
         // every PAM prompt (always so with sudo-rs), turning e.g. a one-time
         // "Verification code:" into a password prompt. sudo's own prompt
@@ -488,9 +518,23 @@ bool Connection::keepalive() {
     return false;
 }
 
-bool Connection::writeAll(const std::string& data) {
+bool Connection::writeRaw(const std::string& data) {
     // false once the remote side is gone; the reader thread reports that
     return child_ && child_->write(data);
+}
+
+bool Connection::writeAll(const std::string& data) {
+    if (!tunnelActive_) return writeRaw(data);
+    // Through the su tunnel: base64 frames, typed into the pty by the first
+    // agent. One writer at a time, so frames stay in order.
+    std::lock_guard lock(tunnelWriteMutex_);
+    std::string out;
+    constexpr std::size_t kChunk = 24 * 1024;
+    for (std::size_t off = 0; off < data.size(); off += kChunk) {
+        const std::string frame = base64Encode(data.substr(off, kChunk)) + "\n";
+        out += json{{"op", "pty_input"}, {"session", tunnelSession_}, {"data", base64Encode(frame)}}.dump() + "\n";
+    }
+    return writeRaw(out);
 }
 
 void Connection::setState(ConnectionState state, std::string detail) {
@@ -585,6 +629,139 @@ void Connection::run() {
     auto started = Clock::now();
     auto lastOutput = started;  // a prompt is only taken as one once output pauses
     bool waitingForAnswer = false, promptAnswered = false;
+    auto passwordSentAt = started;
+    // su through a pty of a first, unprivileged agent (see kBecomeSuMarker).
+    bool tunnel = false, tunnelOpened = false, tunnelUp = false, answerToTunnel = false;
+    std::string tunnelUser, tunnelPre, tunnelFrames, tunnelOut, tunnelErr, tunnelLast;
+    std::vector<std::string> secrets;  // sent into the pty: never logged, should su echo them
+    std::int64_t tunnelSid = 0;
+    // Types text into the su pty, through the first agent.
+    auto ptyInputRaw = [&](const std::string& text) {
+        writeRaw(json{{"op", "pty_input"}, {"session", tunnelSid}, {"data", base64Encode(text)}}.dump() + "\n");
+    };
+    auto fail = [&](const std::string& reason) {
+        {
+            std::lock_guard lock(mutex_);
+            if (failReason_.empty()) failReason_ = reason;
+        }
+        terminateProcess();
+        termSent = true;
+    };
+    // Output of the su pty: plain text until the ready marker, then frames.
+    auto onTunnelOutput = [&](std::string bytes) {
+        if (!tunnelUp) {
+            for (const char c : bytes)
+                if (c != '\r') tunnelPre += c;
+            std::size_t pos;
+            while (!tunnelUp && (pos = tunnelPre.find('\n')) != std::string::npos) {
+                const std::string line = tunnelPre.substr(0, pos);
+                tunnelPre.erase(0, pos + 1);
+                if (line == kReadyMarker) {
+                    // The target user's Python is up, its terminal raw: send the glue, then the agent.
+                    tunnelUp = true;
+                    for (auto& sec : secrets) std::fill(sec.begin(), sec.end(), '\0');
+                    secrets.clear();
+                    wipePassword();
+                    log(passwordSent ? "authenticated, starting agent" : "starting agent");
+                    ptyInputRaw(base64Encode(std::string(kTtyGlueSource)) + "\n");
+                    tunnelFrames = std::move(tunnelPre);  // anything after the marker is framed
+                    tunnelPre.clear();
+                    tunnelActive_ = true;
+                    sendAgent();
+                    bytes.clear();
+                    break;
+                }
+                if (std::find(secrets.begin(), secrets.end(), line) != secrets.end()) continue;  // echoed
+                if (line.empty()) continue;
+                if (passwordSent && line.find("Sorry") != std::string::npos) {
+                    std::lock_guard lock(mutex_);
+                    failReason_ = (promptAnswered ? "incorrect password or code (" : "incorrect password (") + line + ")";
+                }
+                tunnelLast = line;
+                log(line);
+            }
+            if (!tunnelUp) return;
+        }
+        tunnelFrames += bytes;
+        std::size_t pos;
+        while ((pos = tunnelFrames.find('\n')) != std::string::npos) {
+            std::string frame = tunnelFrames.substr(0, pos);
+            tunnelFrames.erase(0, pos + 1);
+            if (!frame.empty() && frame.back() == '\r') frame.pop_back();
+            if (frame.size() < 2) continue;
+            std::string& stream = frame[0] == 'E' ? tunnelErr : tunnelOut;
+            stream += base64Decode(frame.substr(1));
+            std::size_t nl;
+            while ((nl = stream.find('\n')) != std::string::npos) {
+                const std::string line = stream.substr(0, nl);
+                stream.erase(0, nl + 1);
+                if (&stream == &tunnelErr) {
+                    if (!line.empty()) log(line);
+                } else {
+                    handleStdoutLine(line);
+                }
+            }
+        }
+    };
+    auto onTunnelExit = [&](const json& exit) {
+        if (tunnelUp) {
+            fail("the superuser agent ended");
+        } else if (passwordSent && tunnelLast.find("Sorry") != std::string::npos) {
+            fail((promptAnswered ? "incorrect password or code (" : "incorrect password (") + tunnelLast + ")");
+        } else {
+            const std::string how = exit.contains("rc") ? "exit status " + std::to_string(exit.value("rc", 0))
+                                    : exit.contains("signal") ? "signal " + std::to_string(exit.value("signal", 0))
+                                                              : exit.value("error", std::string("ended"));
+            fail("su did not start the agent (" + (tunnelLast.empty() ? how : tunnelLast) + ")");
+        }
+    };
+    // Asks the first agent to run su in a pty, the way it runs a shell.
+    auto openTunnel = [&](const std::string& python) {
+        // The path goes into nested shell quoting: only plain characters.
+        const bool plain = !python.empty() && std::all_of(python.begin(), python.end(), [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '/' || c == '.' || c == '_' || c == '-' ||
+                   c == '+';
+        });
+        if (!plain) {
+            fail("cannot run su: unusual Python path \"" + python + "\"");
+            return;
+        }
+        PtyHandlers handlers;
+        handlers.onOutput = [&](std::string bytes) { onTunnelOutput(std::move(bytes)); };
+        handlers.onExit = [&](const json& exit) { onTunnelExit(exit); };
+        {
+            std::lock_guard lock(mutex_);
+            tunnelSid = nextSession_++;
+            tunnelSession_ = tunnelSid;
+            sessions_[tunnelSid] = std::move(handlers);
+        }
+        // Through /bin/sh whatever the login shell is; su hands the command to
+        // the target user's shell (sh or csh), so double quotes only there.
+        const std::string command = "exec /bin/sh -c 'exec su " + tunnelUser + " -c \"" + python + " -I -c \\\"" +
+                                    kTtyStage2 + "\\\" $SSH_CONNECTION\"'";
+        writeRaw(json{{"op", "pty_open"}, {"session", tunnelSid}, {"command", command}, {"rows", 24},
+                      {"cols", 200}, {"term", "dumb"}}.dump() + "\n");
+    };
+    bool slowLogged = false;
+    // Where start-up got to, and what the host printed last without a newline.
+    auto startupStage = [&]() -> std::string {
+        std::string stage;
+        if (tunnel && !tunnelUp)
+            stage = !tunnelOpened ? "the first agent never reported in"
+                    : passwordSent ? "the password was sent to su, but it never started Python"
+                                   : "no password prompt from su";
+        else if (elevate && !agentSent)
+            stage = passwordSent ? "the password was sent, but sudo/su never started Python"
+                                 : "no password prompt from sudo/su";
+        else if (agentSent && !sawHello)
+            stage = "the agent was sent, but it never reported in";
+        std::string pending;
+        if (!outBuf.empty()) pending += " stdout \"" + showPending(outBuf) + "\"";
+        if (!errBuf.empty()) pending += " stderr \"" + showPending(errBuf) + "\"";
+        if (!tunnelPre.empty()) pending += " terminal \"" + showPending(tunnelPre) + "\"";
+        if (!pending.empty()) stage += (stage.empty() ? "" : "; ") + std::string("unfinished output:") + pending;
+        return stage;
+    };
 
     auto drainLines = [](std::string& buffer, const auto& onLine) {
         std::size_t pos;
@@ -596,6 +773,23 @@ void Connection::run() {
         }
     };
     auto onOut = [&](const std::string& line) {
+        if (!agentSent && elevate && line.rfind(std::string(kBecomeSuMarker) + " ", 0) == 0) {
+            // su: start an ordinary agent first; it will run su for us.
+            tunnel = true;
+            tunnelUser = line.substr(std::strlen(kBecomeSuMarker) + 1);
+            agentSent = true;
+            log("using su in a terminal to become " + tunnelUser);
+            sendAgent();
+            return;
+        }
+        if (tunnel && !tunnelOpened) {
+            const json msg = json::parse(line, nullptr, false);
+            if (msg.is_object() && msg.value("type", "") == "hello") {
+                tunnelOpened = true;
+                openTunnel(msg.value("info", json::object()).value("executable", ""));
+                return;
+            }
+        }
         if (!agentSent && line == kReadyMarker) {
             agentSent = true;
             wipePassword();
@@ -629,9 +823,20 @@ void Connection::run() {
 
         // sudo prompts on stderr, su (OpenPAM without a terminal) on stdout; either
         // way the prompt has no newline yet.
-        for (std::string* pending : {&outBuf, &errBuf}) {
-            if (agentSent || termSent || waitingForAnswer) continue;
-            if (!isPasswordPrompt(*pending)) {
+        for (std::string* pending : {&outBuf, &errBuf, &tunnelPre}) {
+            const bool viaTunnel = pending == &tunnelPre;
+            if (termSent || waitingForAnswer) continue;
+            if (viaTunnel ? !tunnelOpened || tunnelUp : agentSent) continue;
+            // When the answer was already waiting (the password sent ahead to
+            // su), the next output follows the password prompt directly, e.g.
+            // "Password:Verification code: ": take the password prompt on its own.
+            std::string head = *pending;
+            if (const auto colon = pending->find(':'); colon != std::string::npos) {
+                std::size_t end = colon + 1;
+                while (end < pending->size() && ((*pending)[end] == ' ' || (*pending)[end] == '\t')) ++end;
+                if (end < pending->size() && isPasswordPrompt(pending->substr(0, end))) head = pending->substr(0, end);
+            }
+            if (!isPasswordPrompt(head)) {
                 // Anything else asked (a one-time code, ...) goes to the user,
                 // once the output has paused so a half-received line isn't taken for it.
                 if (!isOtherPrompt(*pending) || Clock::now() - lastOutput < std::chrono::milliseconds(300)) continue;
@@ -654,11 +859,12 @@ void Connection::run() {
                     promptCancelled_ = false;
                 }
                 waitingForAnswer = true;
+                answerToTunnel = viaTunnel;
                 callbacks_.onPrompt(prompt);
                 continue;
             }
-            log(*pending);
-            pending->clear();
+            log(head);
+            pending->erase(0, head.size());
             std::string password;
             {
                 std::lock_guard lock(mutex_);
@@ -671,9 +877,17 @@ void Connection::run() {
                 break;
             }
             passwordSent = true;
-            writeAll(password + "\n");
+            passwordSentAt = Clock::now();
+            if (viaTunnel) {
+                secrets.push_back(password);
+                ptyInputRaw(password + "\n");
+            } else {
+                writeAll(password + "\n");
+            }
             std::fill(password.begin(), password.end(), '\0');
         }
+
+        if (!sawHello && tunnelUp && state() == ConnectionState::Connected) sawHello = true;
 
         if (waitingForAnswer && !termSent) {
             std::optional<std::string> answer;
@@ -689,7 +903,12 @@ void Connection::run() {
                 terminateProcess();
                 termSent = true;
             } else if (answer) {
-                writeAll(*answer + "\n");
+                if (answerToTunnel) {
+                    secrets.push_back(*answer);
+                    ptyInputRaw(*answer + "\n");
+                } else {
+                    writeAll(*answer + "\n");
+                }
                 std::fill(answer->begin(), answer->end(), '\0');
                 waitingForAnswer = false;
                 promptAnswered = true;
@@ -706,9 +925,21 @@ void Connection::run() {
             {
                 std::lock_guard lock(mutex_);
                 timedOut = state_ == ConnectionState::Connecting && !waitingForAnswer &&
-                           Clock::now() - started > kHelloTimeout;
+                           Clock::now() - started > startupTimeout_;
                 graceOver = disconnectRequested_ && Clock::now() - disconnectAt_ > kDisconnectGrace;
-                if (timedOut) failReason_ = "timed out waiting for the remote agent to start";
+            }
+            if (timedOut) {
+                const std::string stage = startupStage();
+                std::lock_guard lock(mutex_);
+                failReason_ = "timed out waiting for the remote agent to start" +
+                              (stage.empty() ? std::string() : " (" + stage + ")");
+            }
+            // A progress note while becoming another user takes unusually long.
+            if (!timedOut && elevate && passwordSent && (tunnel ? !tunnelUp : !agentSent) && !waitingForAnswer &&
+                !slowLogged &&
+                Clock::now() - passwordSentAt > std::chrono::seconds(20)) {
+                slowLogged = true;
+                log("still waiting after the password: " + startupStage());
             }
             if (timedOut || graceOver) {
                 terminateProcess();

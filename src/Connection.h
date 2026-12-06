@@ -84,6 +84,8 @@ public:
     // onStateChanged also fires after each successful ping (latency update).
     // Call before start(). Defaults: 15 s / 120 s.
     void setKeepalive(std::chrono::milliseconds interval, std::chrono::milliseconds timeout);
+    // How long the agent may take to report in (default 150 s). Call before start().
+    void setStartupTimeout(std::chrono::milliseconds timeout) { startupTimeout_ = timeout; }
 
     // For a command built with become.enabled: answers the first "Password:"
     // prompt (from sudo/su) with `password` and sends the agent only once the
@@ -106,7 +108,8 @@ private:
     void handleStdoutLine(const std::string& line);
     void setState(ConnectionState state, std::string detail = {});
     void log(const std::string& line);
-    bool writeAll(const std::string& data);
+    bool writeAll(const std::string& data);  // to the agent: raw, or framed through the su tunnel
+    bool writeRaw(const std::string& data);  // to the transport as it is
     void terminateProcess();
     void sendAgent();
     void wipePassword();
@@ -131,6 +134,7 @@ private:
     std::chrono::steady_clock::time_point disconnectAt_;
     std::chrono::milliseconds pingInterval_{15000};
     std::chrono::milliseconds pingTimeout_{120000};
+    std::chrono::milliseconds startupTimeout_{150000};  // must exceed ssh's ConnectTimeout
     std::chrono::steady_clock::time_point pingSentAt_;  // epoch => ping right after hello
     bool pingOutstanding_ = false;
     std::optional<std::chrono::milliseconds> latency_;
@@ -142,6 +146,11 @@ private:
     std::string password_;
 
     std::unique_ptr<ChildProcess> child_;  // the transport (normally ssh); set in start()
+    // su tunnel: once up, writeAll() frames everything into this pty session
+    // of the first agent (see kBecomeSuMarker in Connection.cpp).
+    std::atomic<bool> tunnelActive_{false};
+    std::int64_t tunnelSession_ = 0;
+    std::mutex tunnelWriteMutex_;
     std::thread reader_;
     std::atomic<bool> silent_{false};  // set during destruction: no more callbacks
 };

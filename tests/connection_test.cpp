@@ -75,12 +75,15 @@ static ConnectionCallbacks logToStderr() {
 }
 
 // Connects to the local host through the fake sudo/su; returns the final state.
+// `timeout`: start-up timeout (0: the default).
 // `answer` replies to other prompts (one-time codes): nullopt cancels; unset
 // means no onPrompt callback at all. `prompts` collects what was asked.
 static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& password,
                                    std::string* detail, json* info = nullptr,
                                    std::function<std::optional<std::string>(const std::string&)> answer = {},
-                                   std::vector<std::string>* prompts = nullptr) {
+                                   std::vector<std::string>* prompts = nullptr,
+                                   std::chrono::milliseconds timeout = std::chrono::milliseconds(0),
+                                   std::vector<std::string>* logs = nullptr) {
     VarMap vars = {{"ansible_connection", "local"}};
     vars.insert(extraVars.begin(), extraVars.end());
     std::string error;
@@ -92,6 +95,12 @@ static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& p
         return ConnectionState::Failed;
     }
     ConnectionCallbacks cb = logToStderr();
+    std::mutex logMutex;
+    if (logs)
+        cb.onLog = [&](const std::string& line) {
+            std::lock_guard lock(logMutex);
+            logs->push_back(line);
+        };
     Connection* self = nullptr;
     if (answer)
         cb.onPrompt = [&](const std::string& prompt) {
@@ -104,6 +113,7 @@ static ConnectionState becomeLocal(const VarMap& extraVars, const std::string& p
         };
     Connection c(std::move(argv), std::move(cb));
     self = &c;
+    if (timeout.count() > 0) c.setStartupTimeout(timeout);
     c.setElevation(password);
     c.start();
     waitFor(c, ConnectionState::Connected);
@@ -540,10 +550,100 @@ int main(int, char** argv0) {
                               &prompts) == ConnectionState::Connected);
             CHECK(prompts.size() == 1);
             unsetenv("FAKE_OTP_FIRST");
-            // su (OpenPAM prompts on stdout)
-            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, give("424242")) ==
-                  ConnectionState::Connected);
+            // su in a terminal: codes are asked there too
+            prompts.clear();
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, give("424242"),
+                              &prompts, std::chrono::milliseconds(20000)) == ConnectionState::Connected);
+            CHECK(prompts == std::vector<std::string>{"Verification code:"});
             unsetenv("FAKE_OTP");
+        }
+        // su runs in a terminal (FreeBSD's reads until end of input without one),
+        // and the superuser agent is tunnelled through it.
+        {
+            setenv("FAKE_SU_EOF", "1", 1);
+            json info;
+            std::vector<std::string> logs;
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, &info, {}, nullptr,
+                              std::chrono::milliseconds(20000), &logs) == ConnectionState::Connected);
+            if (!detail.empty()) std::cerr << "  detail: " << detail << "\n";
+            CHECK(info.is_object() && info.value("python", "").rfind("3.", 0) == 0);
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "wrong", &detail, nullptr, {}, nullptr,
+                              std::chrono::milliseconds(20000)) == ConnectionState::Failed);
+            CHECK(detail.find("incorrect password") != std::string::npos && detail.find("Sorry") != std::string::npos);
+            unsetenv("FAKE_SU_EOF");
+            // Real traffic through the tunnel: a large command output, and a pty
+            // session whose bytes include tty control characters.
+            {
+                VarMap vars = {{"ansible_connection", "local"}, {"ansible_become_method", "su"}};
+                BecomeOptions become;
+                become.enabled = true;
+                std::string err;
+                Connection c(buildConnectCommand("local", vars, &err, become), logToStderr());
+                c.setElevation("s3cret");
+                c.start();
+                CHECK(waitFor(c, ConnectionState::Connected, 30));
+                // 200 kB of NUL bytes: binary output through both framing layers.
+                const auto big = roundTrip(c, {{"op", "exec"}, {"shell", "head -c 200000 /dev/zero"}});
+                const std::string zeros = big ? big->value("result", json::object()).value("stdout", "") : "";
+                CHECK(zeros.size() == 200000 && zeros.find_first_not_of('\0') == std::string::npos);
+
+                std::mutex m;
+                std::condition_variable cv;
+                std::string output;
+                bool exited = false;
+                PtyHandlers h;
+                h.onOutput = [&](std::string bytes) {
+                    std::lock_guard lock(m);
+                    output += bytes;
+                    cv.notify_all();
+                };
+                h.onExit = [&](const json&) {
+                    std::lock_guard lock(m);
+                    exited = true;
+                    cv.notify_all();
+                };
+                // cat echoes back what it reads; ^C, ^D, ^S, ^Z would mean something to a cooked tty.
+                // Typed only once the terminal is raw: before that, ^C would end cat.
+                const std::int64_t sid = c.openPty("stty raw -echo; echo READY; cat", 24, 80, h);
+                CHECK(sid > 0);
+                {
+                    std::unique_lock lock(m);
+                    cv.wait_for(lock, std::chrono::seconds(10), [&] { return output.find("READY") != std::string::npos; });
+                }
+                const std::string payload = std::string("a\x03" "b\x04" "c\x13" "d\x1a" "e") + "-end";
+                c.ptyInput(sid, payload);
+                {
+                    std::unique_lock lock(m);
+                    cv.wait_for(lock, std::chrono::seconds(10), [&] { return output.find("-end") != std::string::npos; });
+                    CHECK(output.find(payload) != std::string::npos);
+                }
+                c.ptyClose(sid);
+                c.disconnect();
+            }
+            // An su that echoes what is typed: the password still never reaches the log.
+            setenv("FAKE_SU_ECHO", "1", 1);
+            logs.clear();
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, {}, nullptr,
+                              std::chrono::milliseconds(20000), &logs) == ConnectionState::Connected);
+            CHECK(std::none_of(logs.begin(), logs.end(),
+                               [](const std::string& l) { return l.find("s3cret") != std::string::npos; }));
+            unsetenv("FAKE_SU_ECHO");
+            // su that doesn't ask at all
+            setenv("FAKE_SU_NOASK", "1", 1);
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, {}, nullptr,
+                              std::chrono::milliseconds(20000)) == ConnectionState::Connected);
+            unsetenv("FAKE_SU_NOASK");
+        }
+        // su that hangs after the password: the timeout says where, and what it printed.
+        {
+            setenv("FAKE_SU_HANG", "Last login: \x01 tty", 1);
+            CHECK(becomeLocal({{"ansible_become_method", "su"}}, "s3cret", &detail, nullptr, {}, nullptr,
+                              std::chrono::milliseconds(8000)) == ConnectionState::Failed);
+            CHECK(detail.find("timed out") != std::string::npos);
+            CHECK(detail.find("the password was sent to su") != std::string::npos);
+            CHECK(detail.find("terminal \"Last login: \\x01 tty\"") != std::string::npos);
+            if (detail.find("Last login") == std::string::npos) std::cerr << "  detail: " << detail << "\n";
+            unsetenv("FAKE_SU_HANG");
         }
         // No prompt at all (NOPASSWD): the agent starts right away.
         setenv("FAKE_NOPASSWD", "1", 1);
