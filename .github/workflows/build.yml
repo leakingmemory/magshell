@@ -76,3 +76,50 @@ jobs:
         with:
           name: magshell-windows-x86_64
           path: dist/magshell-windows-x86_64.zip
+
+  # A Windows installer (NSIS) from the Windows build. makensis runs on Linux too.
+  windows-installer:
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: magshell-windows-x86_64
+      - name: Install NSIS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nsis unzip
+      - name: Build the installer
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^project\(magshell VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+          test -n "$version"
+          unzip -q magshell-windows-x86_64.zip -d stage
+          src="$PWD/stage/magshell"
+          cp assets/magshell.ico "$src/"
+          # One File / Delete line per file (all in one folder), so the
+          # uninstaller removes exactly what was installed.
+          : > install-files.nsh
+          : > uninstall-files.nsh
+          for f in "$src"/*; do
+            name="$(basename "$f")"
+            [ -f "$f" ] || { echo "unexpected directory in the package: $name" >&2; exit 1; }
+            [ "$name" = magshell.ico ] && continue
+            echo "File \"$src/$name\"" >> install-files.nsh
+            echo "Delete \"\$INSTDIR\\$name\"" >> uninstall-files.nsh
+          done
+          cat install-files.nsh uninstall-files.nsh
+          # The licence page shows plain text best with Windows line ends.
+          sed 's/$/\r/' LICENSE > license.txt
+          size_kb="$(du -sk "$src" | cut -f1)"
+          makensis -V3 \
+            -DVERSION="$version" -DSOURCE="$src" -DSIZE_KB="$size_kb" \
+            -DFILES="$PWD/install-files.nsh" -DUNFILES="$PWD/uninstall-files.nsh" \
+            -DLICENSE="$PWD/license.txt" -DOUTFILE="$PWD/magshell-$version-setup.exe" \
+            packaging/windows/magshell.nsi
+          ls -l magshell-*-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magshell-windows-x86_64-setup
+          path: magshell-*-setup.exe
