@@ -3,6 +3,8 @@
 
 #include "AgentProxy.h"
 
+#include "SshAgent.h"  // makePrivateDirectory
+
 #ifndef _WIN32
 
 #include <cerrno>
@@ -85,9 +87,9 @@ bool AgentProxy::start(const std::string& baseDir, const std::string& upstream, 
     stopping_ = false;
     setUpstream(upstream);
 
-    std::string tmpl = baseDir + "/magshell-proxy-XXXXXX";
-    if (!mkdtemp(tmpl.data())) return fail(baseDir + ": " + std::strerror(errno));
-    dir_ = tmpl;
+    std::string dirError;
+    dir_ = makePrivateDirectory(baseDir, "magshell-proxy-", &dirError);  // 0700
+    if (dir_.empty()) return fail(dirError);
     socket_ = dir_ + "/agent.sock";
 
     sockaddr_un addr{};

@@ -299,10 +299,48 @@ std::string agentBaseDir() {
     std::error_code ec;
     for (const char* var : {"XDG_RUNTIME_DIR", "TMPDIR"}) {
         const char* v = std::getenv(var);
-        if (v && *v && fs::is_directory(v, ec)) return v;
+        if (!v || !*v || !fs::is_directory(v, ec)) continue;
+#ifndef _WIN32
+        if (access(v, W_OK) != 0) continue;  // e.g. a confined process may not write there
+#endif
+        return v;
     }
     const fs::path tmp = fs::temp_directory_path(ec);
     return ec ? std::string("/tmp") : tmp.string();
+}
+
+std::string makePrivateDirectory(const std::string& baseDir, const std::string& prefix, std::string* error) {
+#ifdef _WIN32
+    (void)baseDir;
+    (void)prefix;
+    if (error) *error = "not used on Windows";
+    return {};
+#else
+    namespace fs = std::filesystem;
+    std::vector<std::string> candidates{baseDir};
+    for (const char* var : {"XDG_RUNTIME_DIR", "TMPDIR"})
+        if (const char* v = std::getenv(var); v && *v) candidates.emplace_back(v);
+    std::error_code ec;
+    if (const fs::path t = fs::temp_directory_path(ec); !ec) candidates.push_back(t.string());
+    candidates.emplace_back("/tmp");
+
+    std::string last = "no usable directory";
+    std::vector<std::string> tried;
+    for (std::string dir : candidates) {
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        if (dir.empty() || std::find(tried.begin(), tried.end(), dir) != tried.end()) continue;
+        tried.push_back(dir);
+        std::string tmpl = dir + "/" + prefix + "XXXXXX";
+        if (tmpl.size() + std::strlen("/agent.sock") >= sizeof(sockaddr_un{}.sun_path)) {
+            last = dir + ": path too long for a socket";
+            continue;
+        }
+        if (mkdtemp(tmpl.data())) return tmpl;
+        last = dir + ": " + std::strerror(errno);
+    }
+    if (error) *error = last;
+    return {};
+#endif
 }
 
 SshAgentProcess::~SshAgentProcess() { stop(); }
@@ -331,9 +369,9 @@ bool SshAgentProcess::start(const std::string& program, const std::string& baseD
     };
     stop();
 
-    std::string tmpl = baseDir + "/magshell-agent-XXXXXX";
-    if (!mkdtemp(tmpl.data())) return fail(baseDir + ": " + std::strerror(errno));
-    dir_ = tmpl;  // mkdtemp makes it 0700
+    std::string dirError;
+    dir_ = makePrivateDirectory(baseDir, "magshell-agent-", &dirError);  // 0700
+    if (dir_.empty()) return fail(dirError);
     socket_ = dir_ + "/agent.sock";
     if (socket_.size() >= sizeof(sockaddr_un{}.sun_path)) return fail("socket path too long: " + socket_);
 

@@ -147,4 +147,11 @@ std::vector<std::string> findPkcs11Providers(const std::string& root = {});
 // Where our agent's socket directory goes: $XDG_RUNTIME_DIR, else $TMPDIR, else /tmp.
 std::string agentBaseDir();
 
+// Creates a new private (0700) directory named <prefix>XXXXXX for an agent
+// socket: in `baseDir` if possible, otherwise in the first of
+// $XDG_RUNTIME_DIR, $TMPDIR, the system temp directory and /tmp where that
+// works (a confined process may be denied some of them) and leaves room for
+// "/agent.sock" within a Unix socket path. Returns "" (with `error`) if none does.
+std::string makePrivateDirectory(const std::string& baseDir, const std::string& prefix, std::string* error);
+
 }  // namespace magshell

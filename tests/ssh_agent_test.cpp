@@ -167,6 +167,27 @@ int main(int, char** argv0) {
                                                  "/usr/lib64/pkcs11/libtpm2_pkcs11.so"}));
         fs::remove_all(root);
     }
+    // A private directory falls back when the preferred place isn't usable
+    {
+        std::string error;
+        const fs::path fallback = base / "fallback";
+        fs::create_directories(fallback);
+        const char* oldXdg = std::getenv("XDG_RUNTIME_DIR");
+        const std::string savedXdg = oldXdg ? oldXdg : "";
+        setenv("XDG_RUNTIME_DIR", "/nonexistent/also-missing", 1);
+        setenv("TMPDIR", fallback.c_str(), 1);
+        const std::string d = makePrivateDirectory("/nonexistent/magshell-test", "magshell-test-", &error);
+        if (d.empty()) std::cerr << "  " << error << "\n";
+        CHECK(fs::path(d).parent_path() == fallback && fs::is_directory(d));
+        if (oldXdg) setenv("XDG_RUNTIME_DIR", savedXdg.c_str(), 1);
+        else unsetenv("XDG_RUNTIME_DIR");
+        struct stat st {};
+        CHECK(stat(d.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+        fs::remove(d);
+        const std::string here2 = makePrivateDirectory(base.string(), "magshell-test-", &error);
+        CHECK(fs::path(here2).parent_path() == base);
+        fs::remove(here2);
+    }
     // Nothing there, or nothing set
     {
         CHECK(!probeAgent("").reachable);
