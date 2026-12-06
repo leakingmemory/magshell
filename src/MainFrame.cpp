@@ -67,7 +67,6 @@ enum {
     ID_AgentList,
     ID_AgentPrivate,
     ID_AgentSecurityKey,
-    ID_AgentPkcs11Add,
     ID_AgentPkcs11Remove,
     ID_AgentSession,
 };
@@ -191,12 +190,10 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     // ssh-agent: what it holds, and which agent magshell's connections use.
     auto* agentMenu = new wxMenu;
     agentMenu->Append(ID_AgentAddKeys, "&Add Keys...",
-                     "Choose keys from ~/.ssh to load into ssh-agent, asking for passphrases");
+                     "Choose keys from ~/.ssh and PKCS#11 modules (smart cards, YubiKey PIV, TPM) to load into ssh-agent");
     agentMenu->Append(ID_AgentSecurityKey, "Load Keys from &Security Key",
                      "Load the resident keys on a FIDO security key (e.g. a YubiKey) into ssh-agent; "
                      "asks for the key's PIN");
-    agentMenu->Append(ID_AgentPkcs11Add, "Add PKCS#&11 Provider...",
-                     "Load the keys of a smart card, YubiKey PIV or TPM PKCS#11 module into ssh-agent (ssh-add -s)");
     agentMenu->Append(ID_AgentPkcs11Remove, "&Remove PKCS#11 Provider...",
                      "Make ssh-agent forget a PKCS#11 module's keys (ssh-add -e)");
     agentMenu->Append(ID_AgentList, "&List Keys", "Show the keys ssh-agent holds in the log");
@@ -260,7 +257,6 @@ MainFrame::MainFrame(std::filesystem::path inventoryPath, std::unique_ptr<AgentS
     Bind(wxEVT_MENU, &MainFrame::onReload, this, wxID_REFRESH);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { openAgentKeysDialog(); }, ID_AgentAddKeys);
     Bind(wxEVT_MENU, &MainFrame::onStartPrivateAgent, this, ID_AgentPrivate);
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) { choosePkcs11Provider(true); }, ID_AgentPkcs11Add);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { choosePkcs11Provider(false); }, ID_AgentPkcs11Remove);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { runSshAdd({"-K"}, "keys from the security key"); }, ID_AgentSecurityKey);
     Bind(wxEVT_MENU, &MainFrame::onReturnToSessionAgent, this, ID_AgentSession);
@@ -1188,19 +1184,49 @@ void MainFrame::openAgentKeysDialog() {
     std::string scanError;
     auto scan = runKeysHelper({}, &scanError);
     if (!scan) appendLog("ssh-agent", "could not list the keys in ~/.ssh: " + wxString::FromUTF8(scanError));
+    // PKCS#11 modules: the ones ticked last time come ticked again.
+    std::vector<std::string> remembered;
+    wxConfigBase* config = wxConfigBase::Get();
+    if (config) {
+        for (const auto& m : wxSplit(config->Read("/agent/pkcs11Modules", ""), '\n'))
+            if (!m.empty()) remembered.push_back(m.utf8_string());
+        if (const wxString old = config->Read("/agent/pkcs11Provider", ""); remembered.empty() && !old.empty())
+            remembered.push_back(old.utf8_string());  // remembered by the earlier PKCS#11 dialog
+    }
     AgentKeysDialog dlg(this, sshDir, scan ? std::move(scan->privateKeys) : std::vector<LocalPrivateKey>{}, scanError,
-                        std::move(agentKeys), agentError);
+                        std::move(agentKeys), agentError, findPkcs11Providers(), remembered);
     if (dlg.ShowModal() != wxID_OK) return;
     const auto paths = dlg.selectedPaths();
-    if (paths.empty()) return;
-    runSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
-                                       : wxString::Format("%zu keys", paths.size()));
+    const auto modules = dlg.selectedModules();
+    if (config) {
+        wxString list;
+        for (const auto& m : modules) list += (list.empty() ? "" : "\n") + wxString::FromUTF8(m);
+        config->Write("/agent/pkcs11Modules", list);
+        config->Flush();
+    }
+    // One at a time, so passphrase and PIN prompts don't overlap.
+    if (!paths.empty())
+        queueSshAdd(paths, paths.size() == 1 ? wxString::FromUTF8(std::filesystem::path(paths[0]).filename().string())
+                                             : wxString::Format("%zu keys", paths.size()));
+    for (const auto& m : modules) queueSshAdd({"-s", m}, wxString::FromUTF8(m));
+}
+
+void MainFrame::queueSshAdd(const std::vector<std::string>& args, const wxString& what) {
+    sshAddQueue_.push_back({args, what});
+    for (const auto& [pid, run] : sshAdds_)
+        if (!run.list) return;  // one is running; this starts when it ends
+    auto next = std::move(sshAddQueue_.front());
+    sshAddQueue_.pop_front();
+    runSshAdd(next.first, next.second);
 }
 
 void MainFrame::choosePkcs11Provider(bool add) {
     // The last provider used is remembered (in magshell's config file).
     wxConfigBase* config = wxConfigBase::Get();
-    const std::string last = config ? config->Read("/agent/pkcs11Provider", "").utf8_string() : std::string();
+    std::string last = config ? config->Read("/agent/pkcs11Provider", "").utf8_string() : std::string();
+    if (config)
+        if (const wxString list = config->Read("/agent/pkcs11Modules", ""); !list.empty())
+            last = wxSplit(list, '\n')[0].utf8_string();
     Pkcs11Dialog dlg(this, add, findPkcs11Providers(), last);
     if (dlg.ShowModal() != wxID_OK) return;
     const std::string provider = dlg.provider();
@@ -1260,6 +1286,14 @@ void MainFrame::onSshAddEnded(wxProcessEvent& event) {
     }
     const SshAddRun run = it->second;
     sshAdds_.erase(it);
+    // The next queued ssh-add, once this one has finished.
+    if (!run.list && !sshAddQueue_.empty())
+        CallAfter([this] {
+            if (sshAddQueue_.empty()) return;
+            auto next = std::move(sshAddQueue_.front());
+            sshAddQueue_.pop_front();
+            runSshAdd(next.first, next.second);
+        });
     wxProcess* process = run.process;  // handled here, so ours to delete
 
     wxString output;

@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include <wx/button.h>
+#include <wx/checklst.h>
 #include <wx/filedlg.h>
 #include <wx/listctrl.h>
 #include <wx/msgdlg.h>
@@ -29,14 +30,15 @@ enum Column { ColFile, ColKey, ColFingerprint, ColComment, ColPassphrase, ColAge
 
 AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, std::vector<LocalPrivateKey> keys,
                                  const std::string& scanError, std::optional<std::vector<AgentIdentity>> agentKeys,
-                                 const std::string& agentError)
+                                 const std::string& agentError, const std::vector<std::string>& modules,
+                                 const std::vector<std::string>& rememberedModules)
     : wxDialog(parent, wxID_ANY, "Add Keys to Agent", wxDefaultPosition, wxDefaultSize,
                wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
       agentKeys_(std::move(agentKeys)) {
     wxString where = u(sshDir);
     if (const wxString home = wxGetHomeDir(); where.StartsWith(home + "/")) where = "~" + where.Mid(home.size());
     auto* intro = new wxStaticText(this, wxID_ANY,
-                                   "Private keys in " + where + ". Tick the ones to load into ssh-agent; "
+                                   "Private keys in " + where + ": tick the ones to load into ssh-agent; "
                                    "you'll be asked for each key's passphrase.");
     status_ = new wxStaticText(this, wxID_ANY, "");
     if (agentKeys_) {
@@ -64,12 +66,25 @@ AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, st
     if (!scanError.empty()) empty->SetForegroundColour(wxColour(205, 40, 40));
     empty->Show(keys_.empty());
 
+    // PKCS#11 modules: the ones used last time ticked, then the rest found on the system.
+    auto* modulesIntro = new wxStaticText(this, wxID_ANY,
+                                          "PKCS#11 modules (smart cards, YubiKey PIV, TPM): tick to load their keys; "
+                                          "you'll be asked for each module's PIN.");
+    modules_ = new wxCheckListBox(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(1000, 110)));
+    for (const auto& m : rememberedModules) addModule(m, true);
+    for (const auto& m : modules) addModule(m, false);
+    auto* noModules = new wxStaticText(this, wxID_ANY, "No PKCS#11 modules found; use Other Module... to pick one.");
+    noModules->Show(modulePaths_.empty());
+
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     auto* other = new wxButton(this, wxID_ANY, "&Other File...");
     other->SetToolTip("Choose a private key file somewhere else");
+    auto* otherModule = new wxButton(this, wxID_ANY, "Other &Module...");
+    otherModule->SetToolTip("Choose a PKCS#11 module somewhere else");
     add_ = new wxButton(this, wxID_OK, "&Add to Agent");
     add_->SetDefault();
-    buttons->Add(other);
+    buttons->Add(other, 0, wxRIGHT, 6);
+    buttons->Add(otherModule);
     buttons->AddStretchSpacer();
     buttons->Add(new wxButton(this, wxID_CANCEL), 0, wxRIGHT, 6);
     buttons->Add(add_);
@@ -79,9 +94,13 @@ AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, st
     sizer->Add(status_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
     sizer->Add(list_, 1, wxEXPAND | wxALL, 12);
     sizer->Add(empty, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+    sizer->Add(modulesIntro, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
+    sizer->Add(modules_, 0, wxEXPAND | wxALL, 12);
+    sizer->Add(noModules, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
     sizer->Add(buttons, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
     SetSizerAndFit(sizer);
     intro->Wrap(list_->GetSize().x);
+    modulesIntro->Wrap(list_->GetSize().x);
     Fit();
     CentreOnParent();
 
@@ -101,6 +120,8 @@ AgentKeysDialog::AgentKeysDialog(wxWindow* parent, const std::string& sshDir, st
         updateButtons();
     });
     other->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { addOtherFile(); });
+    otherModule->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { addOtherModule(); });
+    modules_->Bind(wxEVT_CHECKLISTBOX, [this](wxCommandEvent&) { updateButtons(); });
     updateButtons();
 }
 
@@ -159,7 +180,40 @@ void AgentKeysDialog::addOtherFile() {
     updateButtons();
 }
 
-void AgentKeysDialog::updateButtons() { add_->Enable(agentKeys_.has_value() && !selectedPaths().empty()); }
+void AgentKeysDialog::addModule(const std::string& path, bool checked) {
+    const auto it = std::find(modulePaths_.begin(), modulePaths_.end(), path);
+    if (it != modulePaths_.end()) {
+        if (checked) modules_->Check(static_cast<unsigned>(it - modulePaths_.begin()));
+        return;
+    }
+    modulePaths_.push_back(path);
+    const int i = modules_->Append(u(path));
+    if (checked) modules_->Check(static_cast<unsigned>(i));
+}
+
+void AgentKeysDialog::addOtherModule() {
+#ifdef __WXMSW__
+    wxFileDialog dlg(this, "Choose a PKCS#11 module", "", "", "PKCS#11 modules (*.dll)|*.dll|All files (*.*)|*.*",
+                     wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+#else
+    wxFileDialog dlg(this, "Choose a PKCS#11 module", "/usr/lib64/pkcs11", "",
+                     "PKCS#11 modules (*.so)|*.so|All files (*)|*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+#endif
+    if (dlg.ShowModal() != wxID_OK) return;
+    addModule(dlg.GetPath().utf8_string(), true);
+    updateButtons();
+}
+
+std::vector<std::string> AgentKeysDialog::selectedModules() const {
+    std::vector<std::string> out;
+    for (unsigned i = 0; i < modulePaths_.size(); ++i)
+        if (modules_->IsChecked(i)) out.push_back(modulePaths_[i]);
+    return out;
+}
+
+void AgentKeysDialog::updateButtons() {
+    add_->Enable(agentKeys_.has_value() && (!selectedPaths().empty() || !selectedModules().empty()));
+}
 
 std::vector<std::string> AgentKeysDialog::selectedPaths() const {
     std::vector<std::string> out;

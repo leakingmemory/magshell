@@ -119,6 +119,9 @@ private:
 
     // ssh-add, with magshell itself as the passphrase prompt; logs the outcome.
     void runSshAdd(const std::vector<std::string>& args, const wxString& what);
+    // Runs it after the ssh-add runs before it, so prompts come one at a time.
+    void queueSshAdd(const std::vector<std::string>& args, const wxString& what);
+    std::deque<std::pair<std::vector<std::string>, wxString>> sshAddQueue_;
     void onSshAddEnded(wxProcessEvent& event);
     void openAgentKeysDialog();
     // Asks for a PKCS#11 module and runs ssh-add -s (add) or -e (remove) with it.
