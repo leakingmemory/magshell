@@ -857,6 +857,262 @@ def op_accounts_audit(req):
             "sshd": {k: config[k] for k in wanted if k in config}, "system": platform.system()}
 
 
+
+# ---------------------------------------------------------------- storage
+
+# Filesystems that hold no storage of their own (or, like squashfs snap images,
+# are read-only and always full): left out.
+_PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "securityfs", "pstore", "debugfs", "tracefs",
+              "configfs", "fusectl", "mqueue", "hugetlbfs", "bpf", "autofs", "binfmt_misc", "efivarfs",
+              "rpc_pipefs", "nsfs", "selinuxfs", "devfs", "fdescfs", "procfs", "linprocfs", "linsysfs",
+              "squashfs", "nullfs", "fuse.portal", "fuse.gvfsd-fuse", "ramfs", "devtmpfs"}
+
+_SBIN = ("/sbin", "/usr/sbin", "/usr/local/sbin", "/bin", "/usr/bin", "/usr/local/bin")
+
+
+def _find_tool(name):
+    for d in os.environ.get("PATH", "").split(os.pathsep) + list(_SBIN):
+        path = os.path.join(d, name)
+        if d and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _tool_output(argv, timeout=20):
+    """(stdout, error): error is None on success, else why it failed."""
+    tool = _find_tool(argv[0])
+    if not tool:
+        return None, "not installed"
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        proc = subprocess.Popen([tool] + argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, start_new_session=True)
+    except OSError as e:
+        return None, str(e)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.communicate()
+        return None, "timed out"
+    if proc.returncode != 0:
+        lines = [l for l in err.decode("utf-8", "replace").splitlines()
+                 if l.strip() and not l.strip().startswith("WARNING: Running as a non-root user")]
+        return None, (lines[0].strip() if lines else "exit status %d" % proc.returncode)
+    return out.decode("utf-8", "replace"), None
+
+
+def _unescape_mount(s):
+    # mountinfo and fstab escape space, tab, newline and backslash as \ooo
+    out, i = "", 0
+    while i < len(s):
+        if s[i] == "\\" and len(s[i + 1:i + 4]) == 3 and s[i + 1:i + 4].isdigit():
+            out += chr(int(s[i + 1:i + 4], 8))
+            i += 4
+        else:
+            out += s[i]
+            i += 1
+    return out
+
+
+def _mounts():
+    """Mounted filesystems: source, target, fstype, options, and on Linux the
+    device number and the root of the mount within its filesystem (binds)."""
+    mounts = []
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                left, _, right = line.rstrip("\n").partition(" - ")
+                a, b = left.split(" "), right.split(" ")
+                if len(a) < 6 or len(b) < 2:
+                    continue
+                mounts.append({"dev": a[2], "root": _unescape_mount(a[3]), "target": _unescape_mount(a[4]),
+                               "options": a[5], "fstype": b[0], "source": _unescape_mount(b[1])})
+        return mounts
+    except (IOError, OSError):
+        pass
+    out, _ = _tool_output(["mount", "-p"])
+    for line in (out or "").splitlines():
+        p = line.split()
+        if len(p) >= 4:
+            mounts.append({"source": _unescape_mount(p[0]), "target": _unescape_mount(p[1]), "fstype": p[2],
+                           "options": p[3], "root": "/", "dev": ""})
+    return mounts
+
+
+def _statvfs_all(targets, timeout=5.0):
+    """statvfs of each path, in threads, so a hung network mount can't hold
+    the agent up: {path: dict or None (not responding) or str (error)}."""
+    import time
+    results = {}
+    lock = threading.Lock()
+
+    def one(path):
+        try:
+            st = os.statvfs(path)
+            r = {"size": st.f_blocks * st.f_frsize, "used": (st.f_blocks - st.f_bfree) * st.f_frsize,
+                 "avail": st.f_bavail * st.f_frsize, "files": st.f_files, "files_free": st.f_ffree}
+        except OSError as e:
+            r = e.strerror or str(e)
+        with lock:
+            results[path] = r
+
+    threads = []
+    for path in targets:
+        t = threading.Thread(target=one, args=(path,))
+        t.daemon = True
+        t.start()
+        threads.append(t)
+    deadline = time.time() + timeout
+    for t in threads:
+        t.join(max(0.0, deadline - time.time()))
+    with lock:
+        return {p: results.get(p) for p in targets}
+
+
+def _zpool_status(text):
+    """Pools from `zpool status -P`: name, state, status/action lines, scan,
+    errors, and the device tree [{name, state, read, write, cksum, note, children}]."""
+    pools, pool, stack, in_config = [], None, [], False
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        key, sep, value = stripped.partition(":")
+        if not in_config and sep and key in ("pool", "state", "status", "action", "scan", "errors", "see"):
+            if key == "pool":
+                pool = {"name": value.strip(), "state": "", "status": "", "scan": "", "errors": "", "config": []}
+                pools.append(pool)
+            elif pool is not None and key in pool:
+                pool[key] = value.strip()
+            continue
+        if pool is None:
+            continue
+        if stripped == "config:":
+            in_config, stack = True, []
+            continue
+        if not in_config:
+            continue
+        if stripped.startswith("errors:"):
+            pool["errors"] = stripped.partition(":")[2].strip()
+            in_config = False
+            continue
+        if not stripped or stripped.startswith("NAME"):
+            continue
+        body = line.lstrip("\t")
+        depth = (len(body) - len(body.lstrip(" "))) // 2
+        p = stripped.split(None, 5)
+        node = {"name": p[0], "state": p[1] if len(p) > 1 else "", "children": []}
+        if len(p) >= 5:
+            node.update({"read": p[2], "write": p[3], "cksum": p[4], "note": p[5] if len(p) > 5 else ""})
+        else:
+            node["note"] = " ".join(p[2:])
+        if node["name"].startswith("/dev/"):
+            try:
+                node["dev"] = os.path.realpath(node["name"])[len("/dev/"):]
+            except OSError:
+                pass
+            node["name"] = node["name"][len("/dev/"):]
+        del stack[depth:]
+        (stack[-1]["children"] if stack else pool["config"]).append(node)
+        stack.append(node)
+    return pools
+
+
+def _lvm_report(command, fields):
+    out, err = _tool_output([command, "--reportformat", "json", "--units", "b", "--nosuffix", "-o", fields])
+    if err:
+        return None, err
+    try:
+        report = json.loads(out)["report"][0]
+        return next(iter(v for v in report.values())), None
+    except (ValueError, KeyError, IndexError, StopIteration):
+        return None, "unexpected output"
+
+
+def op_storage(req):
+    """Mounted filesystems with their usage, block devices (lsblk on Linux,
+    GEOM on FreeBSD), ZFS pools and datasets, and LVM; each part says why it
+    is missing if it is."""
+    result = {"system": platform.system(), "errors": {}}
+    mounts = [m for m in _mounts() if m["fstype"] not in _PSEUDO_FS]
+    usage = _statvfs_all(sorted({m["target"] for m in mounts}))
+    for m in mounts:
+        u = usage.get(m["target"])
+        if isinstance(u, dict):
+            m.update(u)
+        else:
+            m["error"] = "not responding" if u is None else u
+        # The kernel's name for the device ("dm-1" for /dev/mapper/vg-root,
+        # "gpt/rootfs" on FreeBSD), to find it among the block devices.
+        if m["source"].startswith("/dev/"):
+            try:
+                m["kname"] = os.path.realpath(m["source"])[len("/dev/"):]
+            except OSError:
+                m["kname"] = m["source"][len("/dev/"):]
+    result["mounts"] = mounts
+
+    if result["system"] == "Linux":
+        out, err = _tool_output(["lsblk", "-J", "-b", "-o",
+                                 "NAME,KNAME,MAJ:MIN,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT,MODEL,RO,ROTA,TRAN"])
+        if err:
+            result["errors"]["lsblk"] = err
+        else:
+            try:
+                result["lsblk"] = json.loads(out).get("blockdevices", [])
+            except ValueError:
+                result["errors"]["lsblk"] = "unexpected output"
+    else:
+        out, err = _tool_output(["sysctl", "-n", "kern.geom.conftxt"])
+        if err:
+            result["errors"]["geom"] = err
+        else:
+            geom = []
+            for line in out.splitlines():
+                p = line.split()
+                if len(p) < 5 or not p[0].isdigit():
+                    continue
+                attrs = dict(zip(p[5::2], p[6::2]))
+                geom.append({"depth": int(p[0]), "class": p[1], "name": p[2], "size": int(p[3]),
+                             "sector": int(p[4]), "type": attrs.get("ty", ""), "scheme": attrs.get("xs", "")})
+            result["geom"] = geom
+
+    if _find_tool("zpool"):
+        out, err = _tool_output(["zpool", "list", "-Hp", "-o", "name,size,alloc,free,frag,cap,health"])
+        if err:
+            result["errors"]["zpool"] = err
+        else:
+            pools = []
+            for line in out.splitlines():
+                p = line.split("\t")
+                if len(p) >= 7:
+                    pools.append(dict(zip(("name", "size", "alloc", "free", "frag", "cap", "health"), p)))
+            status, err = _tool_output(["zpool", "status", "-P"])
+            byname = {s["name"]: s for s in _zpool_status(status or "")}
+            for pool in pools:
+                pool["status"] = byname.get(pool["name"], {})
+            result["zpools"] = pools
+            out, err = _tool_output(["zfs", "list", "-Hp", "-t", "filesystem,volume", "-o",
+                                     "name,type,used,avail,refer,quota,refquota,reservation,volsize,"
+                                     "mountpoint,mounted,compressratio"])
+            if err:
+                result["errors"]["zfs"] = err
+            else:
+                keys = ("name", "type", "used", "avail", "refer", "quota", "refquota", "reservation", "volsize",
+                        "mountpoint", "mounted", "compressratio")
+                result["datasets"] = [dict(zip(keys, line.split("\t"))) for line in out.splitlines()
+                                      if line.count("\t") >= len(keys) - 1]
+
+    if _find_tool("vgs"):
+        vgs, err = _lvm_report("vgs", "vg_name,vg_size,vg_free,pv_count,lv_count,vg_attr")
+        if err:
+            result["errors"]["lvm"] = err
+        else:
+            result["vgs"] = vgs
+            result["lvs"], _ = _lvm_report("lvs", "lv_name,vg_name,lv_size,lv_attr,pool_lv,origin,data_percent,"
+                                                  "metadata_percent,lv_kernel_major,lv_kernel_minor,segtype")
+            result["pvs"], _ = _lvm_report("pvs", "pv_name,vg_name,pv_size,pv_free,dev_size")
+    return result
+
 OPS = {
     "ping": op_ping,
     "authorized_keys": op_authorized_keys,
@@ -864,6 +1120,7 @@ OPS = {
     "authorized_keys_append": op_authorized_keys_append,
     "authorized_keys_all": op_authorized_keys_all,
     "accounts_audit": op_accounts_audit,
+    "storage": op_storage,
     "info": op_info,
     "ssh_kexinit": op_ssh_kexinit,
     "exec": op_exec,

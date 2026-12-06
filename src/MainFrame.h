@@ -23,6 +23,7 @@
 #include "SshAgent.h"
 #include "AccountsDialog.h"
 #include "SshAuditDialog.h"
+#include "StorageDialog.h"
 
 class wxTextCtrl;
 class wxAuiNotebook;
@@ -143,6 +144,8 @@ private:
     void onAbout(wxCommandEvent&);
     void onListKeys(wxCommandEvent&);
     void openAccountsDialog();
+    void openStorageDialog();
+    void readStorage(std::uint64_t dialogId);
     void readAccounts(std::uint64_t dialogId);
     // Opens a keys dialog for the selection; `add` starts the add-key flow.
     void openKeysDialog(bool add);
@@ -195,6 +198,7 @@ private:
     std::uint64_t nextKeyDialog_ = 1;
     std::map<std::uint64_t, wxWeakRef<SshAuditDialog>> auditDialogs_;
     std::map<std::uint64_t, wxWeakRef<AccountsDialog>> accountDialogs_;
+    std::map<std::uint64_t, wxWeakRef<StorageDialog>> storageDialogs_;
     std::uint64_t nextAuditDialog_ = 1;
 
     std::map<std::string, std::unique_ptr<Connection>> connections_;

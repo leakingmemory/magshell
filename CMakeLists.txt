@@ -36,7 +36,7 @@ file(READ ${ICON_SVG} MAGSHELL_ICON_SVG)
 configure_file(src/AppIcon.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/AppIcon.h @ONLY)
 
 # Everything that doesn't need wxWidgets, so it can be tested on its own.
-add_library(magshell_core STATIC src/ChildProcess.cpp src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp src/AccountAudit.cpp)
+add_library(magshell_core STATIC src/ChildProcess.cpp src/Inventory.cpp src/Connection.cpp src/AuthorizedKeys.cpp src/SshAudit.cpp src/InventoryEditor.cpp src/SshAgent.cpp src/KeyScan.cpp src/AgentProxy.cpp src/AccountAudit.cpp src/Storage.cpp)
 target_include_directories(magshell_core
     PUBLIC src
     PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
@@ -75,7 +75,7 @@ if(WIN32)
     configure_file(src/magshell.rc.in ${CMAKE_CURRENT_BINARY_DIR}/generated/magshell.rc @ONLY)
     set(MAGSHELL_WIN32_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/generated/magshell.rc)
 endif()
-add_executable(magshell WIN32 ${MAGSHELL_WIN32_SOURCES} src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp src/AccountsDialog.cpp)
+add_executable(magshell WIN32 ${MAGSHELL_WIN32_SOURCES} src/App.cpp src/MainFrame.cpp src/TerminalView.cpp src/KeysDialog.cpp src/SshAuditDialog.cpp src/InventoryDialogs.cpp src/AgentKeysDialog.cpp src/Pkcs11Dialog.cpp src/AccountsDialog.cpp src/StorageDialog.cpp)
 target_link_libraries(magshell PRIVATE magshell_core ${wxWidgets_LIBRARIES} magshell_vterm)
 target_include_directories(magshell PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 add_dependencies(magshell magshell-keys)
@@ -127,6 +127,14 @@ if(BUILD_TESTING AND NOT WIN32)
     add_test(NAME agent_accounts_test
              COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_accounts_test.py
                      ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py ${CMAKE_CURRENT_BINARY_DIR})
+
+    # Storage: the agent's parsing, and the hierarchy built from it.
+    add_test(NAME agent_storage_test
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_storage_test.py
+                     ${CMAKE_CURRENT_SOURCE_DIR}/agent/agent.py)
+    add_executable(storage_test tests/storage_test.cpp)
+    target_link_libraries(storage_test PRIVATE magshell_core)
+    add_test(NAME storage_test COMMAND storage_test)
 
     add_executable(account_audit_test tests/account_audit_test.cpp)
     target_link_libraries(account_audit_test PRIVATE magshell_core)
