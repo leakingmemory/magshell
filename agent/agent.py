@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 # magshell remote agent.
 #
 # This file is never copied to the remote host. magshell sends it over the

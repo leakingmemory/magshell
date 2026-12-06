@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // Stand-in for sudo and su (chosen by the name it is run as) for
 // connection_test. Behaves like the real ones without a terminal: sudo -S
 // prompts on stderr and retries, OpenPAM's su prompts on stdout and quits.

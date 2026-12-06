@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 cmake_minimum_required(VERSION 3.20)
 project(magshell VERSION 0.1.0 LANGUAGES CXX)
 

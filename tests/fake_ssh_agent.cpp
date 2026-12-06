@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // Stand-in for `ssh-agent -D -a SOCKET` in the tests. It
 //  - holds FAKE_AGENT_KEYS (default 0) made-up ed25519 identities, plus the
 //    public keys in FAKE_AGENT_HEX, and lists them;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // Adding groups and hosts to INI inventories without disturbing the rest.
 #include <filesystem>
 #include <fstream>

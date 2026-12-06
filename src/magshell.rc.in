@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // Windows resources: the program icon, and wxWidgets' standard resources with
 // a manifest for modern common controls and per-monitor DPI awareness.
 // Generated into the build directory by CMake (for the icon's absolute path).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // SSH algorithm audit: classification, negotiation and verdicts.
 #include <iostream>
 #include <string>

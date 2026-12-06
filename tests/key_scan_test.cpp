@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // The magshell-keys helper and how magshell reads its answers.
 #include <cstdint>
 #include <cstdlib>

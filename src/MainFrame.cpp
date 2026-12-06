@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 #include "MainFrame.h"
 
 #include <functional>
@@ -988,6 +991,16 @@ void MainFrame::onAbout(wxCommandEvent&) {
     info.SetName("magshell");
     info.SetIcon(appIcons().GetIcon(wxSize(128, 128)));
     info.SetDescription("Browse hosts from an Ansible inventory and run commands on them.");
+    info.SetCopyright("(C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>");
+    info.SetLicence(
+        "magshell is free software: you can redistribute it and/or modify it under the terms of the GNU "
+        "General Public License as published by the Free Software Foundation, either version 3 of the "
+        "License, or (at your option) any later version.\n\n"
+        "magshell is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even "
+        "the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General "
+        "Public License for more details.\n\n"
+        "You should have received a copy of the GNU General Public License along with magshell. If not, see "
+        "<https://www.gnu.org/licenses/>.");
     wxAboutBox(info, this);
 }
 

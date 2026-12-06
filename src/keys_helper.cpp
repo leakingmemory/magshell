@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // magshell-keys: reads key files on magshell's behalf and prints only their
 // public information as JSON, so magshell itself needs no access to ~/.ssh.
 //

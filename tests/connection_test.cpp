@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
 // End-to-end test of the bootstrap and agent, using a local /bin/sh instead
 // of ssh (the same path as ansible_connection=local). Needs python3 >= 3.6.
 #include <algorithm>
