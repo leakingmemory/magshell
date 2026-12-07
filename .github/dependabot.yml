@@ -1,0 +1,14 @@
+# Keeps the workflows' actions current. They are pinned to commit hashes with
+# the release in a comment ("@<sha> # v7.0.1"); Dependabot updates both.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci
