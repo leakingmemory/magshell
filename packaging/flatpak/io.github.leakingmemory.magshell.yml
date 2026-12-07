@@ -120,7 +120,11 @@ modules:
       - --disable-tests
       - --disable-cmocka
       - --disable-strict
+      - --disable-autostart-items
       - --with-pcsc-provider=/app/lib/libpcsclite.so.1
+      # Both default to the runtime's (read-only) /usr.
+      - --enable-p11_system_config_modules=/app/share/p11-kit/modules
+      - --with-completiondir=/app/share/bash-completion/completions
     cleanup:
       - /bin
       - /etc/bash_completion.d
