@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
+
+# Flatpak of magshell. Built by the GitHub workflow; locally:
+#   flatpak-builder --user --install --force-clean build-flatpak \
+#       packaging/flatpak/io.github.leakingmemory.magshell.yml
+#
+# ssh, ssh-agent and ssh-add come from the runtime (OpenSSH with FIDO security
+# key support). OpenSC is bundled for PKCS#11 smart cards and YubiKey PIV; it
+# talks to the host's pcscd through the pcsc socket.
+
+id: io.github.leakingmemory.magshell
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: magshell
+rename-desktop-file: magshell.desktop
+rename-icon: magshell
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # The session's ssh-agent.
+  - --socket=ssh-auth
+  # Smart cards (the host's pcscd) and FIDO security keys (/dev/hidraw*).
+  - --socket=pcsc
+  - --device=all
+  # Inventories and ~/.ssh (keys, config, known_hosts) live in the home directory.
+  - --filesystem=home
+  # /etc/ansible (read through /run/host/etc).
+  - --filesystem=host-etc:ro
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /lib/cmake
+  - /share/aclocal
+  - /share/man
+  - /share/doc
+  - '*.la'
+  - '*.a'
+
+modules:
+  - name: wxwidgets
+    config-opts:
+      - --with-gtk=3
+      - --disable-webview
+      - --disable-mediactrl
+      - --without-opengl
+      - --without-sdl
+      - --disable-precomp-headers
+      - --with-libpng=sys
+      - --with-libjpeg=sys
+      - --with-libtiff=sys
+      - --with-zlib=sys
+      - --with-expat=sys
+    cleanup:
+      - /bin
+      - /lib/wx/include
+      - /lib/wx/config
+      - /share/bakefile
+      - /share/locale
+    sources:
+      - type: archive
+        url: https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.12/wxWidgets-3.2.12.tar.bz2
+        sha256: a62719bb5e1dcc41c1a6fc1eecd499c7ee8521f70402c7b1bb3342a1e16344e0
+
+  - name: libvterm
+    buildsystem: simple
+    build-commands:
+      - make PREFIX=/app
+      - make install PREFIX=/app
+    cleanup:
+      - /bin
+    sources:
+      - type: archive
+        url: https://www.leonerd.org.uk/code/libvterm/libvterm-0.3.3.tar.gz
+        sha256: 09156f43dd2128bd347cbeebe50d9a571d32c64e0cf18d211197946aff7226e0
+
+  - name: nlohmann-json
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DJSON_BuildTests=OFF
+    cleanup:
+      - '*'
+    sources:
+      - type: archive
+        url: https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+        sha256: 42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
+
+  # Only the client library is used: pcscd runs on the host.
+  - name: pcsc-lite
+    buildsystem: meson
+    config-opts:
+      - -Dlibsystemd=false
+      - -Dlibudev=false
+      - -Dpolkit=false
+      - -Dusb=false
+      - -Dserial=false
+    cleanup:
+      - /bin
+      - /sbin
+      - /etc
+      - /lib/systemd
+      - /sysusers.d
+      - /share
+    sources:
+      - type: archive
+        url: https://pcsclite.apdu.fr/files/pcsc-lite-2.5.4.tar.xz
+        sha256: 23b1c644ab4f13269d3a9ff26734f473f622deff6ed60492171a9a25f603f078
+
+  - name: opensc
+    config-opts:
+      - --disable-doc
+      - --disable-man
+      - --disable-notify
+      - --disable-tests
+      - --disable-cmocka
+      - --disable-strict
+      - --with-pcsc-provider=/app/lib/libpcsclite.so.1
+    cleanup:
+      - /bin
+      - /etc/bash_completion.d
+      - /share
+    sources:
+      - type: archive
+        url: https://github.com/OpenSC/OpenSC/releases/download/0.27.1/opensc-0.27.1.tar.gz
+        sha256: 976f4a23eaf3397a1a2c3a7aac80bf971a8c3d829c9a79f06145bfaeeae5eca7
+
+  - name: magshell
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    run-tests: true
+    post-install:
+      - install -Dm644 ${FLATPAK_BUILDER_BUILDDIR}/packaging/flatpak/io.github.leakingmemory.magshell.metainfo.xml
+        /app/share/metainfo/io.github.leakingmemory.magshell.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - build
+          - build-flatpak
+          - cmake-build-debug
+          - .flatpak-builder
+          - .idea
+          - .cache

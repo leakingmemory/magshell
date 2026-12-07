@@ -284,7 +284,9 @@ std::vector<std::string> findPkcs11Providers(const std::string& root) {
         if (!root.empty() && s.rfind(root, 0) == 0) s = s.substr(root.size());
         if (std::find(found.begin(), found.end(), s) == found.end()) found.push_back(s);
     };
-    for (const char* dir : libDirs) {
+    std::vector<std::string> dirs(std::begin(libDirs), std::end(libDirs));
+    if (inFlatpak() && root.empty()) dirs.insert(dirs.begin(), "/app/lib");  // the Flatpak's OpenSC
+    for (const std::string& dir : dirs) {
         const fs::path base = fs::path(root + dir);
         for (const auto& entry : fs::directory_iterator(base / "pkcs11", ec))
             if (entry.path().extension() == ".so") add(entry.path());
@@ -407,6 +409,12 @@ bool SshAgentProcess::start(const std::string& program, const std::string& baseD
             dup2(devnull, 2);
         }
         environ = envp.data();
+        if (inFlatpak()) {
+            // ssh-agent only loads PKCS#11 modules from /usr/lib*/ and /usr/local/lib*/
+            // by default; the Flatpak's own (OpenSC) are in /app/lib.
+            execlp(program.c_str(), program.c_str(), "-D", "-a", socket_.c_str(), "-P",
+                   "/usr/lib*/*,/usr/local/lib*/*,/app/lib*/*", static_cast<char*>(nullptr));
+        }
         execlp(program.c_str(), program.c_str(), "-D", "-a", socket_.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }

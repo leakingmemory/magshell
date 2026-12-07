@@ -8,6 +8,7 @@ GenericName=Ansible Host Shell
 Comment=Browse hosts from an Ansible inventory and run commands on them
 Exec=magshell %f
 Icon=magshell
+StartupWMClass=magshell
 Terminal=false
 Categories=System;Network;RemoteAccess;
 Keywords=ssh;ansible;inventory;terminal;shell;

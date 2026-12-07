@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: CC0-1.0 -->
+<component type="desktop-application">
+  <id>io.github.leakingmemory.magshell</id>
+  <name>magshell</name>
+  <summary>Browse hosts from an Ansible inventory and run commands on them</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.leakingmemory">
+    <name>Jan-Espen Oversand</name>
+  </developer>
+  <description>
+    <p>
+      magshell manages the hosts of an Ansible inventory over ssh. It runs a
+      small agent in memory on each host, so nothing is installed on them.
+    </p>
+    <ul>
+      <li>Terminals on one host or a whole group</li>
+      <li>Audits of authorized ssh keys and login accounts</li>
+      <li>Storage (ZFS, LVM, filesystems), containers (Docker, Podman) and network interfaces</li>
+      <li>GlusterFS clusters, damaged entries and copying a brick's version into a mount</li>
+      <li>ssh-agent keys, FIDO security keys and PKCS#11 smart cards</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.leakingmemory.magshell.desktop</launchable>
+  <url type="homepage">https://github.com/leakingmemory/magshell</url>
+  <url type="bugtracker">https://github.com/leakingmemory/magshell/issues</url>
+  <categories>
+    <category>System</category>
+    <category>Network</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>

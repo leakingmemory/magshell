@@ -3,7 +3,7 @@
 
 #include "Inventory.h"
 
-#include "ChildProcess.h"  // homeDirectory
+#include "ChildProcess.h"  // homeDirectory, hostSystemPath
 
 #include <algorithm>
 #include <cctype>
@@ -381,7 +381,7 @@ fs::path defaultInventoryPath() {
     if (const char* cfg = std::getenv("ANSIBLE_CONFIG"); cfg && *cfg) configs.emplace_back(expandUser(cfg));
     configs.emplace_back("ansible.cfg");
     configs.emplace_back(expandUser("~/.ansible.cfg"));
-    configs.emplace_back("/etc/ansible/ansible.cfg");
+    configs.emplace_back(hostSystemPath("/etc/ansible/ansible.cfg"));
 
     for (const auto& cfg : configs) {
         std::ifstream in(cfg);
@@ -403,11 +403,11 @@ fs::path defaultInventoryPath() {
             if (value.empty()) break;
             fs::path p = expandUser(value);
             if (p.is_relative()) p = cfg.parent_path() / p;  // relative to the config file
-            return p;
+            return hostSystemPath(p.string());
         }
         break;
     }
-    return "/etc/ansible/hosts";
+    return hostSystemPath("/etc/ansible/hosts");
 }
 
 }  // namespace magshell

@@ -68,5 +68,10 @@ void unsetEnvironmentVariable(const std::string& name);
 std::string homeDirectory();       // $HOME, or %USERPROFILE% on Windows
 // Name of a sibling program: "magshell-keys" or "magshell-keys.exe".
 std::string executableName(const std::string& base);
+// Running inside a Flatpak sandbox.
+bool inFlatpak();
+// A host configuration path ("/etc/ansible/hosts") as this process sees it:
+// unchanged, or under /run/host inside a Flatpak sandbox.
+std::string hostSystemPath(const std::string& path);
 
 }  // namespace magshell

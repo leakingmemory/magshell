@@ -120,7 +120,10 @@ static void serve(int c) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4 || std::strcmp(argv[1], "-D") || std::strcmp(argv[2], "-a")) return 2;
+    // -D -a <socket> [-P <allowlist>] (magshell adds -P inside Flatpak)
+    if ((argc != 4 && !(argc == 6 && !std::strcmp(argv[4], "-P"))) || std::strcmp(argv[1], "-D") ||
+        std::strcmp(argv[2], "-a"))
+        return 2;
     g_socket = argv[3];
     std::signal(SIGTERM, onTerm);
     auto& ids = g_ids;

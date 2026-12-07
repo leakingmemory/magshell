@@ -525,4 +525,19 @@ std::string executableName(const std::string& base) { return base; }
 
 #endif
 
+bool inFlatpak() {
+#ifdef _WIN32
+    return false;
+#else
+    static const bool flatpak = access("/.flatpak-info", F_OK) == 0;
+    return flatpak;
+#endif
+}
+
+std::string hostSystemPath(const std::string& path) {
+    // Flatpak shows the host's /etc (with --filesystem=host-etc) under /run/host.
+    if (!inFlatpak() || path.rfind("/etc/", 0) != 0) return path;
+    return "/run/host" + path;
+}
+
 }  // namespace magshell
