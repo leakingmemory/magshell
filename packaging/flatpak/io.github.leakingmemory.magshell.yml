@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Jan-Espen Oversand <sigsegv@radiotube.org>
 
-# Flatpak of magshell. Built by the GitHub workflow; locally:
+# Flatpak of magshell. Built by .github/workflows/flatpak.yml (started by hand); locally:
 #   flatpak-builder --user --install --force-clean build-flatpak \
 #       packaging/flatpak/io.github.leakingmemory.magshell.yml
 #
