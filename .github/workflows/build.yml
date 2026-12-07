@@ -8,6 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# The jobs only read the code; artifacts and caches use the runner's own token.
+permissions:
+  contents: read
+
 jobs:
   # Builds and runs the tests on every push. The Flatpak (flatpak.yml) is
   # heavy, so it runs only when started by hand.

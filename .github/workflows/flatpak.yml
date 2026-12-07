@@ -10,6 +10,10 @@ name: flatpak
 on:
   workflow_dispatch:
 
+# The jobs only read the code; artifacts and caches use the runner's own token.
+permissions:
+  contents: read
+
 jobs:
   flatpak:
     runs-on: ubuntu-24.04
